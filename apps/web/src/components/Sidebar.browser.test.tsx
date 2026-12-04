@@ -63,6 +63,7 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { useThreadSelectionStore } from "../threadSelectionStore";
+import { useUiStateStore } from "../uiStateStore";
 import { readLocalApi } from "../localApi";
 import type { Project } from "../types";
 import Sidebar from "./Sidebar";
@@ -166,6 +167,147 @@ describe("sidebar header new thread", () => {
       expect(openCommandPalette).not.toHaveBeenCalled();
       expect(startThread).toHaveBeenCalledExactlyOnceWith(currentProjectRef);
     }
+  });
+});
+
+describe("sidebar pinned project row", () => {
+  it("is absent while no project is pinned", async () => {
+    vi.mocked(useProjects).mockReturnValue([project("atlas"), project("harbor")]);
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    await expect.element(screen.getByRole("combobox", { name: "Projects" })).toBeVisible();
+    expect(screen.getByRole("toolbar", { name: "Pinned projects" }).query()).toBeNull();
+  });
+
+  it("lists pinned projects in pin order and scopes the threads to them", async () => {
+    using stack = new DisposableStack();
+    const previousScope = useUiStateStore.getState().sidebarProjectScopeKeys;
+    stack.defer(() => useUiStateStore.getState().setSidebarProjectScopeKeys(previousScope));
+    useUiStateStore.getState().setSidebarProjectScopeKeys([]);
+    const pinned = (id: string, day: number) => ({
+      ...project(id),
+      pinnedAt: `2026-01-0${day}T00:00:00.000Z`,
+    });
+    vi.mocked(useProjects).mockReturnValue([
+      pinned("ledger", 3),
+      project("atlas"),
+      pinned("harbor", 1),
+      pinned("orbit", 2),
+    ]);
+    // One thread each for two pinned projects and the unpinned one: 0 harbor, 1 orbit, 2 atlas.
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      threadShell(ProjectId.make("harbor"), 0),
+      threadShell(ProjectId.make("orbit"), 1),
+      threadShell(ProjectId.make("atlas"), 2),
+    ]);
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    const expectThreads = async (shown: readonly number[]) => {
+      for (const index of [0, 1, 2]) {
+        const thread = expect.element(screen.getByText(`Thread ${index}`, { exact: true }).first());
+        if (shown.includes(index)) await thread.toBeInTheDocument();
+        else await thread.not.toBeInTheDocument();
+      }
+    };
+    const row = screen.getByRole("toolbar", { name: "Pinned projects" });
+    const button = (name: string) => row.getByRole("button", { name, exact: true });
+    const pressed = () =>
+      row
+        .getByRole("button")
+        .elements()
+        .filter((element) => element.getAttribute("aria-pressed") === "true")
+        .map((element) => element.getAttribute("aria-label"));
+
+    await expect.element(button("harbor")).toBeVisible();
+    expect(
+      row
+        .getByRole("button")
+        .elements()
+        .map((element) => element.getAttribute("aria-label")),
+    ).toEqual(["harbor", "orbit", "ledger"]);
+    await expectThreads([0, 1, 2]);
+
+    await userEvent.click(button("harbor"));
+    await expect.element(button("harbor")).toHaveAttribute("aria-pressed", "true");
+    await expect
+      .element(screen.getByRole("combobox", { name: "Projects: harbor" }))
+      .toBeInTheDocument();
+    expect(pressed()).toEqual(["harbor"]);
+    await expectThreads([0]);
+
+    await userEvent.click(button("orbit"), { modifiers: ["Shift"] });
+    await expect.element(button("orbit")).toHaveAttribute("aria-pressed", "true");
+    expect(pressed()).toEqual(["harbor", "orbit"]);
+    await expectThreads([0, 1]);
+
+    await userEvent.click(button("orbit"));
+    await expect.element(button("harbor")).toHaveAttribute("aria-pressed", "false");
+    expect(pressed()).toEqual(["orbit"]);
+    await expectThreads([1]);
+
+    await userEvent.click(button("orbit"));
+    await expect.element(button("orbit")).toHaveAttribute("aria-pressed", "false");
+    expect(pressed()).toEqual([]);
+    expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual([]);
+    await expectThreads([0, 1, 2]);
+  });
+
+  it("keeps keyboard focus in the row when the focused project is unpinned", async () => {
+    const pinned = (id: string, day: number) => ({
+      ...project(id),
+      pinnedAt: `2026-01-0${day}T00:00:00.000Z`,
+    });
+    // A new element each time, so a rerender reads the projects again.
+    const sidebar = () => (
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    );
+    vi.mocked(useProjects).mockReturnValue([pinned("harbor", 1), pinned("orbit", 2)]);
+    await using screen = await render(sidebar());
+    const row = screen.getByRole("toolbar", { name: "Pinned projects" });
+    const focused = () => document.activeElement?.getAttribute("aria-label");
+
+    (row.getByRole("button", { name: "orbit", exact: true }).element() as HTMLElement).focus();
+    vi.mocked(useProjects).mockReturnValue([pinned("harbor", 1), project("orbit")]);
+    await screen.rerender(sidebar());
+    await vi.waitFor(() => expect(focused()).toBe("harbor"));
+
+    vi.mocked(useProjects).mockReturnValue([project("harbor"), project("orbit")]);
+    await screen.rerender(sidebar());
+    await vi.waitFor(() => expect(focused()).toBe("Search threads"));
+  });
+
+  it("leaves focus alone when an unpinned project had already lost it", async () => {
+    const pinned = (id: string, day: number) => ({
+      ...project(id),
+      pinnedAt: `2026-01-0${day}T00:00:00.000Z`,
+    });
+    const sidebar = () => (
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    );
+    vi.mocked(useProjects).mockReturnValue([pinned("harbor", 1), pinned("orbit", 2)]);
+    await using screen = await render(sidebar());
+    const row = screen.getByRole("toolbar", { name: "Pinned projects" });
+    const orbit = row.getByRole("button", { name: "orbit", exact: true }).element() as HTMLElement;
+
+    orbit.focus();
+    orbit.blur();
+    vi.mocked(useProjects).mockReturnValue([pinned("harbor", 1), project("orbit")]);
+    await screen.rerender(sidebar());
+    await expect
+      .element(row.getByRole("button", { name: "orbit", exact: true }))
+      .not.toBeInTheDocument();
+    expect(document.activeElement).toBe(document.body);
   });
 });
 

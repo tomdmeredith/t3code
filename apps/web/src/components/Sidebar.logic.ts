@@ -1226,6 +1226,86 @@ export function filterSidebarProjectScopeItems<TItem extends { readonly value: s
   );
 }
 
+/**
+ * A pinned project button's click: alone, it scopes to that project, or back to all projects when
+ * it already is the whole scope; with Shift, it adds the project to the scope or removes it.
+ */
+export function nextProjectScopeKeys(input: {
+  readonly scopeKeys: readonly string[];
+  readonly key: string;
+  readonly additive: boolean;
+}): string[] {
+  const { scopeKeys, key } = input;
+  if (input.additive) {
+    return scopeKeys.includes(key)
+      ? scopeKeys.filter((candidate) => candidate !== key)
+      : [...scopeKeys, key];
+  }
+  return scopeKeys.length === 1 && scopeKeys[0] === key ? [] : [key];
+}
+
+/**
+ * Pinned project buttons in the order they were pinned, then by name. The filter menu sorts by
+ * activity; a button that moved whenever a thread updated could not be found without looking.
+ */
+export function orderPinnedProjectButtons<
+  TGroup extends {
+    readonly projectKey: string;
+    readonly displayName: string;
+    readonly pinned: boolean;
+    readonly memberProjects: ReadonlyArray<{ readonly pinnedAt?: string | null | undefined }>;
+  },
+>(groups: readonly TGroup[]): TGroup[] {
+  // A group is as old as its first pinned checkout. An unreadable time sorts last.
+  const pinnedTime = (group: TGroup) =>
+    group.memberProjects.reduce((earliest, member) => {
+      const time = member.pinnedAt == null ? Number.NaN : Date.parse(member.pinnedAt);
+      return Number.isNaN(time) ? earliest : Math.min(earliest, time);
+    }, Number.MAX_SAFE_INTEGER);
+  return groups
+    .filter((group) => group.pinned)
+    .map((group) => ({ group, time: pinnedTime(group) }))
+    .toSorted(
+      (a, b) =>
+        a.time - b.time ||
+        a.group.displayName.localeCompare(b.group.displayName) ||
+        // The key settles a full tie, so the incoming activity order never shows through.
+        (a.group.projectKey < b.group.projectKey ? -1 : 1),
+    )
+    .map((entry) => entry.group);
+}
+
+/**
+ * What tells apart pinned buttons that share a name: the machines the project is on, then its
+ * folder. Keyed by project key; a project with a name of its own has no entry.
+ */
+export function pinnedProjectButtonDetails(
+  groups: ReadonlyArray<{
+    readonly projectKey: string;
+    readonly displayName: string;
+    readonly memberProjects: ReadonlyArray<{
+      readonly environmentLabel: string | null;
+      readonly workspaceRoot: string;
+    }>;
+  }>,
+): Map<string, string> {
+  const nameCounts = new Map<string, number>();
+  for (const group of groups) {
+    nameCounts.set(group.displayName, (nameCounts.get(group.displayName) ?? 0) + 1);
+  }
+  const details = new Map<string, string>();
+  for (const group of groups) {
+    if ((nameCounts.get(group.displayName) ?? 0) < 2) continue;
+    const machines = group.memberProjects
+      .flatMap((member) => (member.environmentLabel ? [member.environmentLabel] : []))
+      .filter((label, index, labels) => labels.indexOf(label) === index);
+    const folder = group.memberProjects[0]?.workspaceRoot;
+    const detail = [...machines, ...(folder ? [folder] : [])].join(" · ");
+    if (detail) details.set(group.projectKey, detail);
+  }
+  return details;
+}
+
 interface SidebarProjectScopeMenuState {
   readonly open: boolean;
   readonly query: string;

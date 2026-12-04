@@ -9,6 +9,9 @@ import { AsyncResult } from "effect/reactivity";
 import {
   ADD_PROJECT_SCOPE_ITEM_VALUE,
   filterSidebarProjectScopeItems,
+  nextProjectScopeKeys,
+  orderPinnedProjectButtons,
+  pinnedProjectButtonDetails,
   filterSidebarV2VisibleThreads,
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
@@ -1898,6 +1901,102 @@ describe("filterSidebarProjectScopeItems", () => {
 
     expect(filter("")).toEqual([ADD_PROJECT_SCOPE_ITEM_VALUE, "all", "p1"]);
     expect(filter("project")).toEqual(["p1"]);
+  });
+});
+
+describe("nextProjectScopeKeys", () => {
+  it.each([
+    { scopeKeys: [], key: "a", additive: false, next: ["a"] },
+    { scopeKeys: ["b"], key: "a", additive: false, next: ["a"] },
+    { scopeKeys: ["a", "b"], key: "a", additive: false, next: ["a"] },
+    { scopeKeys: ["a"], key: "a", additive: false, next: [] },
+    { scopeKeys: [], key: "a", additive: true, next: ["a"] },
+    { scopeKeys: ["b"], key: "a", additive: true, next: ["b", "a"] },
+    { scopeKeys: ["a", "b"], key: "a", additive: true, next: ["b"] },
+    { scopeKeys: ["a"], key: "a", additive: true, next: [] },
+  ])("$scopeKeys + $key (additive=$additive) -> $next", ({ scopeKeys, key, additive, next }) => {
+    expect(nextProjectScopeKeys({ scopeKeys, key, additive })).toEqual(next);
+  });
+});
+
+describe("orderPinnedProjectButtons", () => {
+  const group = (displayName: string, ...pinnedAt: Array<string | null>) => ({
+    projectKey: `key-${displayName}`,
+    displayName,
+    pinned: pinnedAt.some((time) => time !== null),
+    memberProjects: pinnedAt.map((time) => ({ pinnedAt: time })),
+  });
+
+  it("keeps pin order whatever order the groups arrive in, and drops unpinned groups", () => {
+    const first = group("orbit", "2026-01-01T00:00:00.000Z");
+    const second = group("atlas", "2026-01-02T00:00:00.000Z");
+    const third = group("harbor", null, "2026-01-03T00:00:00.000Z");
+    const unpinned = group("ledger", null);
+    const expected = ["orbit", "atlas", "harbor"];
+    for (const groups of [
+      [first, second, third, unpinned],
+      [unpinned, third, second, first],
+    ]) {
+      expect(orderPinnedProjectButtons(groups).map((entry) => entry.displayName)).toEqual(expected);
+    }
+  });
+
+  it("uses a group's earliest pin and breaks ties by name", () => {
+    const sameTime = "2026-01-02T00:00:00.000Z";
+    const groups = [
+      group("zephyr", sameTime),
+      group("atlas", sameTime),
+      group("orbit", "2026-01-05T00:00:00.000Z", "2026-01-01T00:00:00.000Z"),
+    ];
+    expect(orderPinnedProjectButtons(groups).map((entry) => entry.displayName)).toEqual([
+      "orbit",
+      "atlas",
+      "zephyr",
+    ]);
+  });
+
+  it("orders a full tie by project key, not by arrival", () => {
+    const sameTime = "2026-01-02T00:00:00.000Z";
+    const a = { ...group("demo", sameTime), projectKey: "a" };
+    const b = { ...group("demo", sameTime), projectKey: "b" };
+    for (const groups of [
+      [a, b],
+      [b, a],
+    ]) {
+      expect(orderPinnedProjectButtons(groups).map((entry) => entry.projectKey)).toEqual([
+        "a",
+        "b",
+      ]);
+    }
+  });
+});
+
+describe("pinnedProjectButtonDetails", () => {
+  const group = (
+    projectKey: string,
+    displayName: string,
+    ...members: Array<[environmentLabel: string | null, workspaceRoot: string]>
+  ) => ({
+    projectKey,
+    displayName,
+    memberProjects: members.map(([environmentLabel, workspaceRoot]) => ({
+      environmentLabel,
+      workspaceRoot,
+    })),
+  });
+
+  it("describes only the buttons that share a name, by machine then folder", () => {
+    const details = pinnedProjectButtonDetails([
+      group("studio", "demo", ["Studio", "/work/demo"], ["Studio", "/work/demo-2"]),
+      group("laptop", "demo", ["Laptop", "/code/demo"]),
+      group("unlabeled", "demo", [null, "/tmp/demo"]),
+      group("atlas", "atlas", ["Studio", "/work/atlas"]),
+    ]);
+    expect([...details]).toEqual([
+      ["studio", "Studio · /work/demo"],
+      ["laptop", "Laptop · /code/demo"],
+      ["unlabeled", "/tmp/demo"],
+    ]);
   });
 });
 

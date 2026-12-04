@@ -199,6 +199,8 @@ import {
   deleteSelectedThreadEntries,
   ADD_PROJECT_SCOPE_ITEM_VALUE,
   filterSidebarProjectScopeItems,
+  nextProjectScopeKeys,
+  orderPinnedProjectButtons,
   firstValidTimestampMs,
   isSidebarNestedLinkClick,
   isTrailingDoubleClick,
@@ -271,6 +273,7 @@ import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrom
 import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { SidebarHeaderIconButton, SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
+import { SidebarPinnedProjectRow } from "./sidebar/SidebarPinnedProjectRow";
 import { TooltipScrollDismissArea } from "./ui/tooltip";
 import {
   composerDraftHasUserContent,
@@ -1243,11 +1246,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const projectScopeKeys = revealWidensScope ? [] : chosenProjectScopeKeys;
   const projectScopeKey = projectScopeKeys.length === 0 ? null : projectScopeKeys.join("\n");
   const toggleProjectScopeKey = (key: string) =>
-    setProjectScopeKeys(
-      projectScopeKeys.includes(key)
-        ? projectScopeKeys.filter((candidate) => candidate !== key)
-        : [...projectScopeKeys, key],
-    );
+    setProjectScopeKeys(nextProjectScopeKeys({ scopeKeys: projectScopeKeys, key, additive: true }));
   // The widened scope outlives the reveal, so it is written back to the persisted
   // scope. Route changes arrive from history, links and the palette, and only this
   // component holds the project groups that decide a widening, so no single
@@ -3516,6 +3515,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               searchResultCount={threadSearchResults.length}
               activeSearchResultIndex={activeSearchResultIndex}
               onClearSearch={clearThreadSearch}
+            />
+            <SidebarPinnedProjectRow
+              projects={orderPinnedProjectButtons(scopeGroups)}
+              scopeKeys={projectScopeKeys}
+              onSelect={(key, additive) =>
+                setProjectScopeKeys(
+                  nextProjectScopeKeys({ scopeKeys: projectScopeKeys, key, additive }),
+                )
+              }
+              onContextMenu={handleProjectFolderContextMenu}
+              emptyFocusRef={threadSearchInputRef}
             />
           </SidebarGroup>
         }
