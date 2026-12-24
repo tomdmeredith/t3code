@@ -11993,6 +11993,19 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
               lineCount: 5,
             });
 
+            // A poll reads only the member whose transcript moved, not the idle one before it.
+            const readsBeforePoll = reads.length;
+            const secondThreadId = wfMemberEvents(h, 2)[0]?.subagent.childThreadId;
+            yield* fileSystem.writeFileString(
+              NodePath.join(h.transcriptDir, "agent-a2.jsonl"),
+              memberAssistantLine("line-a2", "msg_a2", [{ type: "text", text: "A2 is working" }]),
+            );
+            yield* TestClock.adjust("1 second");
+            yield* h.harness.awaitMatchingEvent(() =>
+              wfMemberItems(h, secondThreadId).some((item) => item.type === "assistant_message"),
+            );
+            assert.lengthOf(reads, readsBeforePoll);
+
             const itemsBefore = wfMemberItems(h, threadId).length;
             const more = memberAssistantLine("line-more", "msg_a1_more", [
               {

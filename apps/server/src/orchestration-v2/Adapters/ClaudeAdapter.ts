@@ -23,6 +23,7 @@ import { mergeWorkflowAgentMetadata, type WorkflowAgentMetadata } from "../workf
 import {
   initialWorkflowAgentTranscriptCursor,
   readWorkflowAgentTranscript,
+  workflowAgentTranscriptChanged,
   type WorkflowAgentTranscriptCursor,
 } from "../workflowAgentTranscript.ts";
 import {
@@ -9427,7 +9428,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const projectClaudeWorkflowMembers = Effect.fnUntraced(function* (input: {
           readonly coordinator: ActiveClaudeSubagent;
           readonly workflow: OrchestrationV2SubagentWorkflow;
-          readonly runningMembersOnly?: boolean;
+          /** Projects only these members, by index, and only while they run. */
+          readonly runningMembers?: ReadonlySet<number>;
         }) {
           const parentThread = input.coordinator.childThread;
           const taskId = input.coordinator.task.nativeTaskRef?.nativeId;
@@ -9453,7 +9455,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                     ? "cancelled"
                     : member.state;
             const settled = status !== "pending" && status !== "running";
-            if (input.runningMembersOnly === true && status !== "running") continue;
+            if (
+              input.runningMembers !== undefined &&
+              (status !== "running" || !input.runningMembers.has(member.index))
+            )
+              continue;
             const prompt = member.prompt ?? member.label;
             const model = member.model ?? parentThread.modelSelection.model;
             const attempt = member.attempt ?? previous?.attempt ?? 1;
@@ -9810,12 +9816,47 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
         // Claude throttles full workflow snapshots, so follow running members' transcripts between them.
         const followingWorkflowMemberTranscripts = new Set<string>();
+        // Runs every second without sdkMessageLock, so it only picks the members worth reading; the
+        // locked read decides again from the current cursors. Undefined once the workflow stops.
+        const workflowMembersToRead = Effect.fnUntraced(function* (taskId: string) {
+          const coordinator = (yield* Ref.get(sessionSubagentsByTaskId)).get(taskId);
+          if (coordinator?.task.workflow === undefined || coordinator.task.status !== "running")
+            return undefined;
+          const { agents, runHandles } = coordinator.task.workflow;
+          const transcriptDir = runHandles?.transcriptDir;
+          const seen = yield* Ref.get(workflowMemberStates);
+          const members = yield* Effect.filter(
+            agents.filter((member) => member.state === "running"),
+            (member) => {
+              const previous = seen.get(`${coordinator.childThreadId}:agent:${member.index}`);
+              if (
+                previous?.status !== "running" ||
+                previous.agentId !== member.agentId ||
+                (member.attempt ?? previous.attempt) > previous.attempt
+              )
+                return Effect.succeed(true);
+              return transcriptDir === undefined ||
+                member.agentId === undefined ||
+                member.cached === true
+                ? Effect.succeed(false)
+                : workflowAgentTranscriptChanged({
+                    transcriptDir,
+                    agentId: member.agentId,
+                    cursor: previous.transcriptCursor,
+                  });
+            },
+            { concurrency: 4 },
+          );
+          return new Set(members.map((member) => member.index));
+        });
         const followWorkflowMemberTranscripts = Effect.fnUntraced(function* (taskId: string) {
           if (followingWorkflowMemberTranscripts.has(taskId)) return;
           followingWorkflowMemberTranscripts.add(taskId);
           yield* Effect.gen(function* () {
             while (true) {
               yield* Effect.sleep(CLAUDE_SUBAGENT_TRANSCRIPT_POLL);
+              const runningMembers = yield* workflowMembersToRead(taskId);
+              if (runningMembers?.size === 0) continue;
               const running = yield* sdkMessageLock.withPermits(1)(
                 Effect.gen(function* () {
                   const coordinator = (yield* Ref.get(sessionSubagentsByTaskId)).get(taskId);
@@ -9827,7 +9868,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   yield* projectClaudeWorkflowMembers({
                     coordinator,
                     workflow: coordinator.task.workflow,
-                    runningMembersOnly: true,
+                    runningMembers: runningMembers ?? new Set(),
                   });
                   return true;
                 }),
