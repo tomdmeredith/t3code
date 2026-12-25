@@ -483,6 +483,28 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("keeps Claude warm for an hour, unless it used a tool that can hold something", () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("claude_warm");
+      const { registry } = yield* makeProviderInstanceRegistry<ClaudeDriverEnv>({
+        drivers: [ClaudeDriver],
+        configMap: {
+          [instanceId]: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: false,
+            config: makeClaudeConfig({}),
+          },
+        },
+      });
+      const claude = yield* registry.getInstance(instanceId);
+      const policy = claude!.orchestrationAdapter.viewedIdlePolicy!();
+      expect(policy.recentTimeoutMs).toBe(60 * 60 * 1000);
+      const holding = ["mcp__playwright__click", "mcp__a__b", "ReadMcpResourceTool", "Workflow"];
+      const others = ["Bash", "Read", "ToolSearch", "WebFetch", "mcp__t3-code__create_threads"];
+      expect([...holding, ...others].filter(policy.holdsResource!)).toEqual(holding);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live("runs Codex and Claude readiness probes from configured tilde paths", () =>
     Effect.gen(function* () {
       if (yield* HostProcess.isWindows) return;

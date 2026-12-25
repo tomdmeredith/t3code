@@ -78,6 +78,7 @@ import {
   expandEnvironmentReferences,
 } from "../mcp/mcpEnvironmentReferences.ts";
 import { readLoginShellVariables } from "../os-jank.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -109,6 +110,11 @@ import * as ThreadViewers from "./ThreadViewers.ts";
 const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 // A runtime that cannot restore its session comes back as a summary of the thread, so it stays longer.
 const NO_RESUME_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+// Recently used agents stay longer, one per 8 GB of memory. Each holds roughly 200 to 500 MB.
+const MAX_RECENT_SESSIONS = 8;
+const MEMORY_BYTES_PER_RECENT_SESSION = 8 * 1024 ** 3;
+// Idle checks that run this late mean the computer slept.
+const IDLE_CHECK_SLACK_MS = 2 * 60 * 1000;
 const DEFAULT_MAX_IDLE_PIN_MS = 4 * 60 * 60 * 1000;
 const RELEASE_SCOPE_CLOSE_TIMEOUT_MS = 30 * 1000;
 /** Past adapters' own 10 s stop fallbacks, so they settle first when the provider answers at all. */
@@ -416,6 +422,11 @@ interface LiveSessionEntry {
   readonly superseded: Deferred.Deferred<void> | undefined;
   readonly busyTurns: ReadonlySet<string>;
   readonly idleFiber: Fiber.Fiber<unknown, unknown> | null;
+  readonly idleSinceMs: number | null;
+  /** Set for good once it used a tool that may hold what only one process can have. */
+  readonly mayHoldResource: Ref.Ref<boolean>;
+  /** When the next idle check of a session kept for being recent is due, by the wall clock. */
+  readonly recentCheckDueMs: Ref.Ref<number | null>;
   readonly pinnedSinceMs: number | null;
   /** Keyed by native thread: a fresh session leaves the replaced one to unload on its own timer. */
   readonly idleThreadUnloads: ReadonlyMap<ProviderThreadId, IdleThreadUnload>;
@@ -767,6 +778,45 @@ export const layerWithOptions = (
         const loaded = entry.loadedProviderThreadKeyByThread.get(pending.threadId);
         return loaded !== undefined && isLoadKeyFor(loaded, pending.providerThread);
       };
+      const hostResources = yield* Effect.serviceOption(HostResources.HostResources);
+      const totalMemoryBytes = (yield* HostProcess.TotalMemoryBytes)();
+      const maxRecentSessions = Math.min(
+        MAX_RECENT_SESSIONS,
+        Math.max(1, Math.round(totalMemoryBytes / MEMORY_BYTES_PER_RECENT_SESSION)),
+      );
+      const mayStayRecent = Effect.fnUntraced(
+        function* (entry: LiveSessionEntry) {
+          if (
+            entry.viewedIdlePolicy?.recentTimeoutMs === undefined ||
+            entry.busyTurns.size > 0 ||
+            entry.idleSinceMs === null ||
+            (yield* Ref.get(entry.mayHoldResource))
+          ) {
+            return false;
+          }
+          const threads = yield* Effect.forEach(entry.attachedThreadIds, projectionStore.getThread);
+          return threads.every(
+            (thread) =>
+              thread.lineage.relationshipToParent !== "subagent" &&
+              thread.archivedAt === null &&
+              thread.settledAt === null,
+          );
+        },
+        Effect.orElseSucceed(() => false),
+      );
+      /** Whether this idle session is among the few most recently used ones that memory has room for. */
+      const isRecentlyUsed = Effect.fnUntraced(function* (entry: LiveSessionEntry) {
+        if (Option.isNone(hostResources) || !(yield* mayStayRecent(entry))) return false;
+        const idleSinceMs = entry.idleSinceMs ?? 0;
+        let newer = 0;
+        for (const other of (yield* Ref.get(sessions)).values()) {
+          const age = (other.idleSinceMs ?? 0) - idleSinceMs;
+          if (age < 0 || (age === 0 && other.openGeneration <= entry.openGeneration)) continue;
+          if (yield* mayStayRecent(other)) newer += 1;
+          if (newer >= maxRecentSessions) return false;
+        }
+        return (yield* hostResources.value.readPressure).memory === "none";
+      });
       const checkWhenIdle = Effect.fnUntraced(function* (
         runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
         check: Effect.Effect<void | "retry">,
@@ -783,21 +833,35 @@ export const layerWithOptions = (
         );
         const startedAt =
           override === undefined && canResume ? yield* Clock.currentTimeMillis : undefined;
+        // Counts across retries, so pending work neither restarts the hour nor looks like sleep.
+        let waitedMs = 0;
         const wait = Effect.gen(function* () {
           yield* Effect.sleep(Duration.millis(timeout));
+          waitedMs += timeout;
           while (true) {
             const entry = (yield* Ref.get(sessions)).get(sessionKey(runtime.providerSessionId));
             if (entry?.runtime !== runtime) return false;
             const policy = entry.viewedIdlePolicy;
-            if (startedAt === undefined || !policy || !isViewed(entry, providerThreadId)) break;
-            // A requested update closes this process anyway, so a viewer no longer keeps it warm.
+            if (startedAt === undefined || !policy) break;
+            // A requested update closes this process anyway, so nothing keeps it warm any longer.
             if (requestIdleRelease && (yield* Deferred.isDone(requestIdleRelease))) break;
-            const remaining = startedAt + policy.timeoutMs - (yield* Clock.currentTimeMillis);
+            const now = yield* Clock.currentTimeMillis;
+            const idleMs = now - startedAt;
+            let remaining = isViewed(entry, providerThreadId) ? policy.timeoutMs - idleMs : 0;
+            // Its connection to the model can die during sleep without the agent noticing.
+            const slept = idleMs > waitedMs + IDLE_CHECK_SLACK_MS;
+            const recentMs =
+              providerThreadId === undefined && !slept
+                ? (policy.recentTimeoutMs ?? 0) - Math.max(idleMs, waitedMs)
+                : 0;
+            const recent = recentMs > remaining && (yield* isRecentlyUsed(entry));
+            if (recent) remaining = recentMs;
             if (remaining <= 0) break;
-            const invalidated = yield* policy.invalidated.pipe(
-              Effect.timeoutOption(Math.min(timeout, remaining)),
-            );
+            const pause = Math.min(timeout, remaining);
+            yield* Ref.set(entry.recentCheckDueMs, recent ? now + pause : null);
+            const invalidated = yield* policy.invalidated.pipe(Effect.timeoutOption(pause));
             if (Option.isSome(invalidated)) break;
+            waitedMs += pause;
           }
           return true;
         });
@@ -2267,6 +2331,7 @@ export const layerWithOptions = (
         // A pending update can skip the timer. Register the checking fiber before it can release.
         yield* Effect.gen(function* () {
           const idleFiber = yield* Effect.fiber;
+          const idleSinceMs = yield* Clock.currentTimeMillis;
           const previous = yield* Ref.modify(sessions, (latest) => {
             const latestEntry = latest.get(key);
             if (latestEntry?.runtime !== entry.runtime || latestEntry.busyTurns.size > 0) {
@@ -2276,12 +2341,14 @@ export const layerWithOptions = (
             updated.set(key, {
               ...latestEntry,
               idleFiber,
+              idleSinceMs,
               ...(options?.providerActivity === true ? { pinnedSinceMs: null } : {}),
             });
             return [latestEntry.idleFiber, updated] as const;
           });
           if (previous === undefined) return;
           yield* cancelIdleFiber(previous);
+          yield* Ref.set(entry.recentCheckDueMs, null);
           yield* checkWhenIdle(
             entry.runtime,
             releaseIfStillIdle({ providerSessionId, idleFiber }),
@@ -3716,6 +3783,11 @@ export const layerWithOptions = (
             }
             const tracked = retryStalls.track(nativeEvent);
             const event = tracked.event;
+            const holdsResource =
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "dynamic_tool" &&
+              event.turnItem.toolName !== null &&
+              entry.viewedIdlePolicy?.holdsResource?.(event.turnItem.toolName) === true;
             const armRetryStall = retryStalls.update(tracked);
             const releaseLiveOutput =
               event.type === "turn_item.updated" &&
@@ -3735,6 +3807,7 @@ export const layerWithOptions = (
               if (lastSessionStatus === "stopped") stoppedByProvider = true;
             }
             return armRetryStall.pipe(
+              Effect.andThen(holdsResource ? Ref.set(entry.mayHoldResource, true) : Effect.void),
               Effect.andThen(
                 event.type === "provider_session.updated"
                   ? sessionUpdates.persist(event)
@@ -4008,7 +4081,15 @@ export const layerWithOptions = (
                 // A session that is kept waits this once, then has a new connection.
                 existing?.internetAddressByThread.set(input.threadId, dead ? now : last);
               }
-              if (existing?.runtime.programReplaced && (yield* existing.runtime.programReplaced)) {
+              // A computer that just woke up can start a turn before the idle check sees the sleep.
+              const recentCheckDueMs = existing && (yield* Ref.get(existing.recentCheckDueMs));
+              const slept =
+                typeof recentCheckDueMs === "number" &&
+                (yield* Clock.currentTimeMillis) > recentCheckDueMs + IDLE_CHECK_SLACK_MS;
+              if (
+                slept ||
+                (existing?.runtime.programReplaced && (yield* existing.runtime.programReplaced))
+              ) {
                 // Read again: a turn or activity can have changed the entry during the file check.
                 const latest = (yield* Ref.get(sessions)).get(key);
                 const openedElsewhere = [...(latest?.openScopes ?? [])].some(
@@ -4212,6 +4293,9 @@ export const layerWithOptions = (
                 superseded,
                 busyTurns: new Set(),
                 idleFiber: null,
+                idleSinceMs: null,
+                mayHoldResource: yield* Ref.make(false),
+                recentCheckDueMs: yield* Ref.make<number | null>(null),
                 pinnedSinceMs: null,
                 idleThreadUnloads: new Map(),
                 internetAddressByThread: new Map(),

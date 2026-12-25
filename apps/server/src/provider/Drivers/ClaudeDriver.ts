@@ -86,6 +86,13 @@ const withoutUsage = (capabilities: ClaudeCapabilitiesProbe): ClaudeCapabilities
   return result;
 };
 
+// Another tool server can hold a browser profile, a port or a file until its agent closes, whatever
+// kind it is. A workflow's agents use the same servers, and T3 may not see each of their calls.
+const claudeToolHoldsResource = (toolName: string) =>
+  (toolName.startsWith("mcp__") && !toolName.startsWith("mcp__t3-code__")) ||
+  toolName.startsWith("ReadMcpResource") ||
+  toolName === "Workflow";
+
 export type ClaudeDriverEnv =
   | ClaudeAdapterDriverEnv
   | ProviderHost.ProviderHost
@@ -205,7 +212,13 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       hasNeedsOwnTurn: true,
       // A restart drops the state of stdio MCP servers, and can miss the prompt cache behind a
       // gateway. A running Claude follows external logins itself, so nothing invalidates it.
-      viewedIdlePolicy: () => ({ timeoutMs: 8 * 60 * 1000, invalidated: Effect.never }),
+      // Reconnecting its MCP servers also holds up the next message, often for seconds.
+      viewedIdlePolicy: () => ({
+        timeoutMs: 8 * 60 * 1000,
+        recentTimeoutMs: 60 * 60 * 1000,
+        holdsResource: claudeToolHoldsResource,
+        invalidated: Effect.never,
+      }),
       getCapabilities: () => Effect.succeed(ClaudeProviderCapabilities),
       planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
       loadModule: () => import("../../orchestration-v2/Adapters/ClaudeAdapter.ts"),
