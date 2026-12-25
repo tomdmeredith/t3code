@@ -36,6 +36,8 @@ const Meta = Schema.Struct({
   tree: Schema.String,
   checksum: Schema.optionalKey(Schema.NullOr(Schema.String)),
   fingerprint: Schema.String,
+  /** Paths the capture left as HEAD has them. */
+  excludePaths: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 const MetaJson = Schema.fromJsonString(Meta);
 const decodeMeta = Schema.decodeEffect(MetaJson);
@@ -150,7 +152,55 @@ export const make = (
     return { scope, cwd: input.cwd, directory };
   };
   type Location = ReturnType<typeof locate>;
-  let lastSaved: Location | undefined;
+
+  const lastModifiedFirst = (files: ReadonlyArray<string>) =>
+    Effect.forEach(files, (file) =>
+      fileSystem.stat(file).pipe(
+        Effect.map((info) => ({
+          file,
+          at: Option.match(info.mtime, { onNone: () => 0, onSome: (at) => at.getTime() }),
+        })),
+        Effect.orElseSucceed(() => ({ file, at: 0 })),
+      ),
+    ).pipe(Effect.map((entries) => entries.toSorted((left, right) => right.at - left.at)));
+
+  /**
+   * Links the folder's last saved index to `indexFile` and returns its meta. Any scope's will do,
+   * as they all hold the same files. It is found on disk, so a restart or another folder's capture
+   * does not lose it.
+   */
+  const linkLastSaved = Effect.fnUntraced(function* (input: {
+    readonly location: Location;
+    readonly fingerprint: string;
+    readonly excludePaths: ReadonlyArray<string>;
+    readonly indexFile: string;
+  }) {
+    const root = path.dirname(input.location.directory);
+    const files = (yield* fileSystem.readDirectory(root))
+      .filter((entry) => entry.endsWith(`-${hex(input.location.cwd)}`))
+      .map((entry) => path.join(root, entry, "meta.json"));
+    const saved: Array<{ meta: typeof Meta.Type; directory: string; complete: boolean }> = [];
+    for (const { file } of yield* lastModifiedFirst(files)) {
+      const meta = yield* fileSystem.readFileString(file).pipe(
+        Effect.flatMap(decodeMeta),
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (meta?.cwd !== input.location.cwd || meta.fingerprint !== input.fingerprint) continue;
+      // Git would have to read everything in a folder that only this capture stages.
+      const complete =
+        meta.excludePaths?.every((entry) => input.excludePaths.includes(entry)) ??
+        meta.scope === input.location.scope;
+      saved.push({ meta, directory: path.dirname(file), complete });
+    }
+    for (const { meta, directory } of saved.toSorted(
+      (left, right) => Number(right.complete) - Number(left.complete),
+    )) {
+      const link = fileSystem.link(path.join(directory, `index.${meta.tree}`), input.indexFile);
+      // Fails when a save replaced it meanwhile, or half of it was lost.
+      if (yield* Effect.isSuccess(link)) return meta;
+    }
+    return undefined;
+  });
 
   /**
    * What decides the blob `git add` records for a file whose stat is unchanged, outside the files
@@ -370,9 +420,9 @@ export const make = (
   });
 
   /**
-   * Links the scope's index (or this folder's last saved one) to `indexFile` and makes it
-   * hold what a rebuilt index would before `git add`: HEAD outside the staged pathspec and for
-   * changed gitlinks, and otherwise every captured path `git add -A` would still stage.
+   * Links the folder's last saved index to `indexFile` and makes it hold what a rebuilt index
+   * would before `git add`: HEAD outside the staged pathspec and for changed gitlinks, and
+   * otherwise every captured path `git add -A` would still stage.
    * Returns the saved tree and index checksum, or undefined to rebuild.
    */
   const claim = Effect.fn("GitVcsDriver.checkpoints.claimCaptureIndex")(
@@ -387,29 +437,11 @@ export const make = (
       readonly env: NodeJS.ProcessEnv;
       readonly indexConfig: ReadonlyArray<string>;
     }) {
-      const { location } = input;
-      const recent = lastSaved;
-      const source =
-        recent !== undefined &&
-        recent.cwd === location.cwd &&
-        recent.directory !== location.directory &&
-        path.dirname(recent.directory) === path.dirname(location.directory) &&
-        !(yield* fileSystem.exists(path.join(location.directory, "meta.json")))
-          ? recent
-          : location;
-      const metaFile = path.join(source.directory, "meta.json");
-      const meta = yield* decodeMeta(yield* fileSystem.readFileString(metaFile));
-      if (
-        meta.scope !== source.scope ||
-        meta.cwd !== location.cwd ||
-        meta.fingerprint !== input.fingerprint
-      ) {
-        return undefined;
-      }
       // The saved index stays until `save` replaces it, so a failed or killed capture costs the
       // next one nothing. Git replaces an index instead of writing into it, and a link keeps the
       // timestamp its racy-entry check depends on.
-      yield* fileSystem.link(path.join(source.directory, `index.${meta.tree}`), input.indexFile);
+      const meta = yield* linkLastSaved(input);
+      if (meta === undefined) return undefined;
       const staged = stagedPaths(input);
       if (staged === undefined) return undefined;
 
@@ -841,6 +873,7 @@ export const make = (
       readonly indexFile: string;
       readonly tree: string;
       readonly fingerprint: string;
+      readonly excludePaths: ReadonlyArray<string>;
     }) {
       const { directory } = input.location;
       const root = path.dirname(directory);
@@ -855,6 +888,7 @@ export const make = (
           tree: input.tree,
           checksum: indexChecksum,
           fingerprint: input.fingerprint,
+          excludePaths: input.excludePaths,
         }),
       );
       // The same tree reuses the index's name. Its old meta must not vouch for entries hashed
@@ -878,7 +912,6 @@ export const make = (
             Effect.onError(() => fileSystem.remove(target, { force: true }).pipe(Effect.ignore)),
           );
       }).pipe(Effect.uninterruptible);
-      lastSaved = input.location;
       yield* Effect.forEach(
         (yield* fileSystem.readDirectory(directory)).filter(
           (entry) => entry.startsWith("index.") && entry !== indexName,
@@ -888,28 +921,15 @@ export const make = (
       );
 
       const now = yield* Clock.currentTimeMillis;
-      const others = yield* Effect.forEach(
-        (yield* fileSystem.readDirectory(root)).filter(
-          (entry) => path.join(root, entry) !== directory,
-        ),
-        (entry) =>
-          fileSystem.stat(path.join(root, entry)).pipe(
-            Effect.map((info) => ({
-              entry,
-              at: Option.match(info.mtime, { onNone: () => 0, onSome: (at) => at.getTime() }),
-            })),
-            Effect.orElseSucceed(() => ({ entry, at: 0 })),
-          ),
+      const others = (yield* fileSystem.readDirectory(root))
+        .map((entry) => path.join(root, entry))
+        .filter((other) => other !== directory);
+      const stale = (yield* lastModifiedFirst(others)).filter(
+        (other, index) => index >= MAX_INDEXES - 1 || now - other.at > IDLE_MS,
       );
-      const stale = others
-        .toSorted((left, right) => right.at - left.at)
-        .filter((other, index) => index >= MAX_INDEXES - 1 || now - other.at > IDLE_MS);
       yield* Effect.forEach(
         stale,
-        ({ entry }) =>
-          fileSystem
-            .remove(path.join(root, entry), { recursive: true, force: true })
-            .pipe(Effect.ignore),
+        ({ file }) => fileSystem.remove(file, { recursive: true, force: true }).pipe(Effect.ignore),
         { discard: true },
       );
     },

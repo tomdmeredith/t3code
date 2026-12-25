@@ -47,6 +47,7 @@ import type {
 import {
   VcsCheckpointStorageError,
   VcsProcessExitError,
+  VcsProcessTimeoutError,
   VcsRepositoryDetectionError,
   VcsUnsupportedOperationError,
   type VcsError,
@@ -669,7 +670,7 @@ export class GitVcsDriver extends Context.Service<
 const WORKSPACE_FILES_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const FLAGGED_INDEX_ENTRIES_MAX_BYTES = 1024 * 1024;
 const CHECKPOINT_RECOVERY_MAX_CANDIDATES = 64;
-const CHECKPOINT_RECOVERY_TIMEOUT = "5 seconds";
+const CHECKPOINT_RECOVERY_TIMEOUT_MS = 5_000;
 const CHECKPOINT_PREPARATION_TIMEOUT_MS = 5 * 60_000;
 const BIG_FILES_MAX_SAMPLED = 64;
 const STALE_CHECKPOINT_SCRATCH_MAX_AGE_MS = 60 * 60_000;
@@ -1958,6 +1959,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                   checkpointRef: input.checkpointRef,
                   cwd: input.cwd,
                 }),
+                excludePaths: input.excludePaths ?? [],
                 ...(yield* fingerprint(config)),
               };
         const claimed =
@@ -1967,7 +1969,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                 ...captureIndex,
                 topLevel: topLevel!,
                 prefix,
-                excludePaths: input.excludePaths ?? [],
                 head: head!,
                 indexFile: tempIndexPath,
                 env: commitEnv,
@@ -2510,6 +2511,21 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               },
             },
           );
+        const offerPreparation = Effect.sync(() => {
+          input.onStagingTimeout?.(
+            capture
+              .once({
+                cwd: input.cwd,
+                checkpointRef: input.checkpointRef,
+                ...(input.excludePaths ? { excludePaths: input.excludePaths } : {}),
+                prepareObjectsIn: gitCommonDir,
+              })
+              .pipe(
+                Effect.catchTags({ StaleCaptureIndex: (error) => Effect.die(error) }),
+                Effect.asVoid,
+              ),
+          );
+        });
         const stageFiles = (exclusions: ReadonlyArray<string>, ignoreErrors = false) =>
           Effect.suspend(() => {
             const excluded = nulFileFolders.has(input.cwd);
@@ -2531,23 +2547,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               ),
             );
           }).pipe(
-            Effect.tapErrorTag("VcsProcessTimeoutError", () =>
-              Effect.sync(() => {
-                input.onStagingTimeout?.(
-                  capture
-                    .once({
-                      cwd: input.cwd,
-                      checkpointRef: input.checkpointRef,
-                      ...(input.excludePaths ? { excludePaths: input.excludePaths } : {}),
-                      prepareObjectsIn: gitCommonDir,
-                    })
-                    .pipe(
-                      Effect.catchTags({ StaleCaptureIndex: (error) => Effect.die(error) }),
-                      Effect.asVoid,
-                    ),
-                );
-              }),
-            ),
+            Effect.tapErrorTag("VcsProcessTimeoutError", () => offerPreparation),
             // With --ignore-errors, exit 1 only reports the files it skipped.
             Effect.catchIf(
               (error) =>
@@ -2582,14 +2582,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                 };
               }).pipe(Effect.orElseSucceed(() => undefined))
             : undefined;
+        const recoveryTimeoutMs = preparing
+          ? CHECKPOINT_PREPARATION_TIMEOUT_MS
+          : CHECKPOINT_RECOVERY_TIMEOUT_MS;
         yield* stageFiles([]).pipe(
           Effect.catchTags({
-            VcsProcessExitError: (error) =>
-              Effect.gen(function* () {
-                // Recovery keeps indexed versions of unreadable files, which must be HEAD's.
-                if (previousTree !== undefined) {
-                  return yield* new CheckpointCaptureIndex.StaleCaptureIndex();
-                }
+            VcsProcessExitError: Effect.fn("GitVcsDriver.checkpoints.recoverStaging")(
+              function* (error: VcsProcessExitError) {
                 // Git cannot stage uncommitted embedded repos; scan for them only after staging fails.
                 const untracked = yield* execute({
                   operation,
@@ -2633,15 +2632,30 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                     exclusions.push(`:(exclude,literal)${entry}`);
                   }
                 }
-                return yield* stageFiles(exclusions, true);
-              }).pipe(
-                Effect.timeoutOrElse({
-                  duration: preparing
-                    ? CHECKPOINT_PREPARATION_TIMEOUT_MS
-                    : CHECKPOINT_RECOVERY_TIMEOUT,
-                  orElse: () => Effect.fail(error),
-                }),
+                // Skipping an unreadable file keeps its indexed version, which must be HEAD's.
+                if (previousTree === undefined) return yield* stageFiles(exclusions, true);
+                if (exclusions.length === 0) return yield* error;
+                return yield* stageFiles(exclusions);
+              },
+              Effect.timeoutOrElse({
+                duration: recoveryTimeoutMs,
+                orElse: () =>
+                  offerPreparation.pipe(
+                    Effect.andThen(
+                      new VcsProcessTimeoutError({
+                        operation,
+                        command: "git add",
+                        cwd: input.cwd,
+                        timeoutMs: recoveryTimeoutMs,
+                      }),
+                    ),
+                  ),
+              }),
+              // A rebuilt index may still stage what a kept one could not.
+              Effect.mapError((cause) =>
+                previousTree === undefined ? cause : new CheckpointCaptureIndex.StaleCaptureIndex(),
               ),
+            ),
           }),
         );
 

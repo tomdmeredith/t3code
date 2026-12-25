@@ -766,10 +766,19 @@ it.effect.each([
   },
   {
     name: "an untracked repository switched to an unborn branch",
-    reuses: false,
+    reuses: true,
     setup: makeNestedRepository,
     change: ({ git }: CaptureIndexChange) =>
       git(["-C", "nested", "symbolic-ref", "HEAD", "refs/heads/unborn"]),
+  },
+  {
+    name: "a repository without a commit appeared next to an edit",
+    reuses: true,
+    change: ({ git, write }: CaptureIndexChange) =>
+      git(["init", "--quiet", "empty"]).pipe(
+        Effect.andThen(write("empty/private.txt", "private\n")),
+        Effect.andThen(write("nested/small.txt", "edited\n")),
+      ),
   },
   {
     name: "an untracked file was edited under core.ignorestat",
@@ -938,6 +947,19 @@ it.effect.each([
           change: ({ write }: CaptureIndexChange) => write(":(magic)", "edited\n"),
         },
       ]),
+  // Root reads mode-000 files, so the permission failure only exists for other users.
+  ...(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0
+    ? []
+    : [
+        {
+          name: "a captured file became unreadable next to a repository without a commit",
+          reuses: false,
+          change: ({ fs, path, cwd, git }: CaptureIndexChange) =>
+            git(["init", "--quiet", "empty"]).pipe(
+              Effect.andThen(fs.chmod(path.join(cwd, "file.txt"), 0)),
+            ),
+        },
+      ]),
 ])(
   "checkpoint capture through a kept index stages what a rebuilt index would: $name",
   ({
@@ -1011,7 +1033,7 @@ it.effect.each([
       yield* change(context);
       const target = newScope ? CheckpointRef.make("refs/t3/other/0") : checkpointRef;
       yield* driver.checkpoints.captureCheckpoint({ cwd: captureCwd, checkpointRef: target });
-      // A fresh driver and scope have no kept index to reuse.
+      yield* fs.remove(path.join(cwd, ".git", "t3-checkpoint-indexes"), { recursive: true });
       const freshRef = CheckpointRef.make("refs/t3/fresh/0");
       yield* (yield* GitVcsDriver.makeVcsDriverShape()).checkpoints.captureCheckpoint({
         cwd: captureCwd,
@@ -1144,6 +1166,48 @@ it.effect("checkpoint capture skips untracked nested repositories without a comm
       yield* fileSystem.readFileString(path.join(cwd, nested, "private.txt")),
       "nested\n",
     );
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("a slow folder with an empty nested repository gets a preparation too", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const live = yield* VcsProcess.VcsProcess;
+    const recovering = yield* Deferred.make<void>();
+    let rebuilt = false;
+    const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+      Effect.provideService(VcsProcess.VcsProcess, {
+        run: (input) => {
+          if (input.args.includes("read-tree")) rebuilt = true;
+          return input.args.includes("--ignore-errors") && (input.timeoutMs ?? 30_000) <= 30_000
+            ? Deferred.succeed(recovering, undefined).pipe(Effect.andThen(Effect.never))
+            : live.run(input);
+        },
+      }),
+    );
+    const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
+    yield* git(["init", "--quiet", "empty"]);
+    yield* fs.writeFileString(path.join(cwd, "media.bin"), "media\n");
+    let prepare: Effect.Effect<void, VcsError> | undefined;
+    const capture = driver.checkpoints.captureCheckpoint({
+      cwd,
+      checkpointRef,
+      onStagingTimeout: (job) => {
+        prepare = job;
+      },
+    });
+    const failed = yield* Effect.forkChild(Effect.flip(capture));
+    yield* Deferred.await(recovering);
+    yield* TestClock.adjust("5 seconds");
+    assert.strictEqual((yield* Fiber.join(failed))._tag, "VcsProcessTimeoutError");
+
+    yield* prepare!;
+    rebuilt = false;
+    yield* capture;
+    assert.isFalse(rebuilt);
+    assert.strictEqual((yield* git(["show", `${checkpointRef}:media.bin`])).stdout, "media\n");
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
@@ -2131,6 +2195,7 @@ it.effect("a prepared index rechecks same-second edits after a large pack retry 
     yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef: target });
     assert.isFalse(rebuilt);
     assert.strictEqual((yield* git(["show", `${target}:a.txt`])).stdout, "later");
+    yield* fs.remove(path.join(cwd, ".git", "t3-checkpoint-indexes"), { recursive: true });
     const fresh = CheckpointRef.make("refs/t3/fresh/0");
     yield* (yield* GitVcsDriver.makeVcsDriverShape()).checkpoints.captureCheckpoint({
       cwd,
@@ -2140,6 +2205,84 @@ it.effect("a prepared index rechecks same-second edits after a large pack retry 
       (yield* git(["rev-parse", `${target}^{tree}`])).stdout,
       (yield* git(["rev-parse", `${fresh}^{tree}`])).stdout,
     );
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("every thread of a folder reuses the files its last capture stored", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const sandbox = yield* fs.makeTempDirectoryScoped();
+    const cwd = path.join(sandbox, "slow");
+    const other = path.join(sandbox, "other");
+    const live = yield* VcsProcess.VcsProcess;
+    let stalled = false;
+    const start = GitVcsDriver.makeVcsDriverShape().pipe(
+      Effect.provideService(VcsProcess.VcsProcess, {
+        run: (input) =>
+          stalled && input.args.includes("add") && (input.timeoutMs ?? 30_000) <= 30_000
+            ? Effect.fail(
+                new VcsProcessTimeoutError({
+                  operation: input.operation,
+                  command: "git",
+                  cwd,
+                  timeoutMs: 30_000,
+                }),
+              )
+            : live.run(input),
+      }),
+    );
+    let driver = yield* start;
+    yield* fs.makeDirectory(cwd);
+    yield* fs.makeDirectory(other);
+    const { git } = yield* makeCheckpointFixture(driver, cwd);
+    yield* makeCheckpointFixture(driver, other);
+    // Git runs the filter each time it reads a file to store it.
+    const reads = path.join(sandbox, "reads");
+    yield* fs.writeFileString(reads, "");
+    yield* git(["config", "filter.count.clean", `echo %f >> "${reads}" && cat`]);
+    yield* fs.writeFileString(path.join(cwd, ".git", "info", "attributes"), "*.bin filter=count\n");
+    const capture = (thread: string, folder = cwd, excludePaths: ReadonlyArray<string> = []) => {
+      const checkpointRef = CheckpointRef.make(`refs/t3/checkpoints/${thread}/1`);
+      return driver.checkpoints
+        .captureCheckpoint({
+          cwd: folder,
+          checkpointRef,
+          excludePaths,
+          onStagingTimeout: (job) => {
+            prepare = job;
+          },
+        })
+        .pipe(Effect.as(checkpointRef));
+    };
+    let prepare: Effect.Effect<void, VcsError> = Effect.void;
+    const addMediaAndTimeOut = Effect.fnUntraced(function* (name: string, thread: string) {
+      yield* fs.writeFileString(path.join(cwd, name), `${name}\n`);
+      // Older than the index, or Git reads the file again to be sure.
+      yield* fs.utimes(path.join(cwd, name), 946_684_800, 946_684_800);
+      stalled = true;
+      assert.strictEqual((yield* Effect.flip(capture(thread)))._tag, "VcsProcessTimeoutError");
+      yield* prepare;
+      stalled = false;
+      yield* fs.writeFileString(reads, "");
+      yield* capture("elsewhere", other);
+    });
+
+    yield* addMediaAndTimeOut("first.bin", "a");
+    yield* capture("b");
+    driver = yield* start;
+    yield* capture("c");
+    assert.strictEqual(yield* fs.readFileString(reads), "");
+
+    // A thread's own older index lacks what the folder stored since.
+    yield* addMediaAndTimeOut("second.bin", "d");
+    // This newer index holds neither.
+    yield* capture("e", cwd, ["first.bin", "second.bin"]);
+    const last = yield* capture("b");
+    assert.strictEqual(yield* fs.readFileString(reads), "");
+    for (const name of ["first.bin", "second.bin"]) {
+      assert.strictEqual((yield* git(["show", `${last}:${name}`])).stdout, `${name}\n`);
+    }
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
