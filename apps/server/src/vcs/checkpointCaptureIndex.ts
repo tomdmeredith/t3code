@@ -43,7 +43,7 @@ const encodeMeta = Schema.encodeEffect(MetaJson);
 /** The capture index no longer matches what a rebuilt index would stage; capture again without it. */
 export class StaleCaptureIndex extends Schema.TaggedError<StaleCaptureIndex>()(
   "StaleCaptureIndex",
-  {},
+  { lent: Schema.Boolean },
 ) {}
 
 /** Refs of one scope differ only in their last segment, the ordinal. */
@@ -151,11 +151,8 @@ export const make = (
   type Location = ReturnType<typeof locate>;
   let lastSaved: Location | undefined;
 
-  /**
-   * What decides the blob `git add` records for a file whose stat is unchanged, outside the files
-   * a capture stages: conversion config and attribute files above the folder or outside the tree.
-   */
-  const fingerprint = Effect.fn("GitVcsDriver.checkpoints.captureIndexFingerprint")(
+  /** The attribute files above the folder or outside the tree, existing or not. */
+  const outsideAttributeFiles = Effect.fn("GitVcsDriver.checkpoints.outsideAttributeFiles")(
     function* (input: {
       readonly cwd: string;
       readonly config: string;
@@ -189,18 +186,30 @@ export const make = (
       ) {
         if (end + 1 < input.prefix.length) parents.push(input.prefix.slice(0, end + 1));
       }
-      const signatures = yield* Effect.forEach(
-        [
-          path.join(input.gitCommonDir, "info", "attributes"),
-          // Git reads relative paths after moving to the working-tree root.
-          globalAttributes === "" ? "" : path.resolve(input.topLevel, globalAttributes),
-          ...parents.map((parent) => path.join(input.topLevel, parent, ".gitattributes")),
-        ],
-        (file) => (file === "" ? Effect.succeed("-") : statSignature(fileSystem, file)),
-      );
-      return `${input.config}\0${signatures.join("\0")}`;
+      return [
+        path.join(input.gitCommonDir, "info", "attributes"),
+        // Git reads relative paths after moving to the working-tree root, `..` in them as the disk
+        // resolves it.
+        globalAttributes === "" || path.isAbsolute(globalAttributes)
+          ? globalAttributes
+          : `${input.topLevel}/${globalAttributes}`,
+        ...parents.map((parent) => path.join(input.topLevel, parent, ".gitattributes")),
+      ];
     },
   );
+
+  /**
+   * What decides the blob `git add` records for a file whose stat is unchanged, outside the files
+   * a capture stages: conversion config and attribute files above the folder or outside the tree.
+   */
+  const fingerprint = Effect.fn("GitVcsDriver.checkpoints.captureIndexFingerprint")(function* (
+    input: Parameters<typeof outsideAttributeFiles>[0],
+  ) {
+    const signatures = yield* Effect.forEach(yield* outsideAttributeFiles(input), (file) =>
+      file === "" ? Effect.succeed("-") : statSignature(fileSystem, file),
+    );
+    return `${input.config}\0${signatures.join("\0")}`;
+  });
 
   /** Whether a capture stages a path, given from the working-tree root. Undefined to rebuild. */
   const stagedPaths = (input: {
@@ -226,13 +235,15 @@ export const make = (
   const noLongerStaged = Effect.fnUntraced(function* (
     topLevel: string,
     paths: ReadonlyArray<string>,
+    /** Also counts an ignored path the user staged, which is captured from their index. */
+    ignoreStaged = false,
   ) {
     // ./ avoids leading : pathspec magic; check-ignore rejects --literal-pathspecs.
     const stdin = paths.map((entryPath) => `./${entryPath}\0`).join("");
     const ignored = yield* execute({
       operation,
       cwd: topLevel,
-      args: ["check-ignore", "-z", "--stdin"],
+      args: ["check-ignore", ...(ignoreStaged ? ["--no-index"] : []), "-z", "--stdin"],
       stdin,
       allowNonZeroExit: true,
       maxOutputBytes: Buffer.byteLength(stdin),
@@ -287,13 +298,14 @@ export const make = (
     topLevel: string,
     paths: ReadonlyArray<string>,
     fingerprint: string,
-    head: string,
+    /** Undefined to count a folder spelled as HEAD does, but not as on disk, as well. */
+    head: string | undefined,
   ) {
     // The fingerprint starts with the capture's Git config.
     const ignoreCase = lastConfigValue(fingerprint, "core.ignorecase");
     const precompose = lastConfigValue(fingerprint, "core.precomposeunicode");
     const ignoresCase = ignoreCase !== undefined && gitBool(ignoreCase);
-    if (!ignoresCase && precompose === undefined) {
+    if (head !== undefined && !ignoresCase && precompose === undefined) {
       return new Set<string>();
     }
     // Git reads names from disk as NFC then, so only a change beyond normalization respells.
@@ -324,6 +336,7 @@ export const make = (
     const suspects = paths.filter((entryPath) =>
       entryPath.split("/").some((_name, index, names) => misspelled(names, index)),
     );
+    if (head === undefined) return new Set(suspects);
     const folders = new Set<string>();
     for (const entryPath of suspects) {
       const names = entryPath.split("/");
@@ -840,5 +853,17 @@ export const make = (
       ),
   );
 
-  return { locate, checksum, fingerprint, claim, unchanged, attributesChanged, save };
+  return {
+    locate,
+    checksum,
+    outsideAttributeFiles,
+    fingerprint,
+    stagedPaths,
+    noLongerStaged,
+    respelled,
+    claim,
+    unchanged,
+    attributesChanged,
+    save,
+  };
 };

@@ -426,9 +426,11 @@ export const layer: Layer.Layer<
     const preparations = yield* FiberMap.make<string>();
     const writers = yield* Semaphore.make(2);
     // If even the long add fails, or hashing alone exceeds the deadline, repeating it
-    // just rewrites the same data. Only a real capture earns another attempt.
+    // just rewrites the same data. Only a real capture, or a computer that may be less busy
+    // hours later, earns another attempt.
     const preparationAttempts = yield* Cache.make<string, void>({
       capacity: 128,
+      timeToLive: "6 hours",
       lookup: () => Effect.void,
     });
     const prepareObjects = Effect.fn("CheckpointService.prepareObjects")(function* (
@@ -441,8 +443,9 @@ export const layer: Layer.Layer<
         cwd,
         Cache.set(preparationAttempts, cwd, undefined).pipe(
           Effect.andThen(prepare),
-          // Also bound waits for process permits and publication after the five-minute add.
-          Effect.timeout("6 minutes"),
+          // Also bound waits for process permits and publication. The add has five minutes, and so
+          // has the check of what it stored, which reads the files again.
+          Effect.timeout("12 minutes"),
           Effect.onInterrupt(() => Cache.invalidate(preparationAttempts, cwd)),
           Effect.tap(() => Cache.invalidate(captureTimeouts, cwd)),
           Effect.catch((error) =>
