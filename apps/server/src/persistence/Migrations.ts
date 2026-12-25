@@ -1,6 +1,7 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Migrator from "effect/sql/Migrator";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
@@ -609,6 +610,9 @@ const MIGRATION_TABLE_SCANS: ReadonlyMap<number, ReadonlyArray<string>> = new Ma
 ]);
 const READ_AHEAD_MIN_DATABASE_BYTES = 128 * 1024 * 1024;
 const READ_AHEAD_RANGES = 64;
+// For the whole upgrade. A healthy one of 39 GB needs a few seconds; a reader that never answers
+// must not keep the app from opening.
+const READ_AHEAD_LIMIT = Duration.seconds(30);
 
 const databaseBytes = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -619,7 +623,7 @@ const databaseBytes = Effect.gen(function* () {
 });
 
 // A scan waits for the disk once per 4 KB page. The client's idle reader workers fetch the same
-// pages side by side first, so the step finds them in the file cache. Failures only lose the speedup.
+// pages side by side first, so the step finds them in the file cache. Returns whether that worked.
 const readTablesAhead = Effect.fn("Migrations.readTablesAhead")(
   function* (tables: ReadonlyArray<string>) {
     const sql = yield* SqlClient.SqlClient;
@@ -656,7 +660,11 @@ const readTablesAhead = Effect.fn("Migrations.readTablesAhead")(
       );
     }
   },
-  (effect) => NodeSqliteClient.readOnly(effect).pipe(Effect.ignore),
+  (effect) =>
+    NodeSqliteClient.readOnly(effect).pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    ),
 );
 
 const makeMigrationLoader = (throughId?: number): Migrator.Loader<never> =>
@@ -793,6 +801,7 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
         ? pending.flatMap(([id]) => MIGRATION_TABLE_SCANS.get(id) ?? [])
         : [],
     );
+    let readAheadLeft = READ_AHEAD_LIMIT;
     for (const [index, [id, name]] of pending.entries()) {
       const step = {
         current: index + 1,
@@ -815,7 +824,18 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
       const tables = (MIGRATION_TABLE_SCANS.get(id) ?? []).filter((table) =>
         tablesToRead.delete(table),
       );
-      if (tables.length > 0) yield* readTablesAhead(tables);
+      if (tables.length > 0) {
+        const [spent, worked] = yield* readTablesAhead(tables).pipe(
+          Effect.timeoutOrElse({
+            duration: readAheadLeft,
+            orElse: () => Effect.succeed(false),
+          }),
+          Effect.timed,
+        );
+        readAheadLeft = Duration.subtract(readAheadLeft, spent);
+        // The next read could wait for the same stuck reader.
+        if (!worked) tablesToRead.clear();
+      }
       executedMigrations.push(...(yield* run({ loader: makeMigrationLoader(id) })));
     }
   }).pipe(
