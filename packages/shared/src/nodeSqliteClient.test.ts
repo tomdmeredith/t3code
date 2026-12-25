@@ -26,6 +26,7 @@ const failingWorkers = vi.hoisted(() => ({ message: undefined as string | undefi
 const checkpointWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
 const checkpointWorkerOverrides = vi.hoisted(() => ({
   frames: undefined as number | undefined,
+  finishFrames: undefined as number | undefined,
   maxAgeMs: undefined as number | undefined,
 }));
 
@@ -37,6 +38,7 @@ vi.mock("node:worker_threads", async (importOriginal) => {
       const data = args[1]?.workerData;
       if (data?.frames !== undefined) {
         data.frames = checkpointWorkerOverrides.frames ?? data.frames;
+        data.finishFrames = checkpointWorkerOverrides.finishFrames ?? data.finishFrames;
         data.maxAgeMs = checkpointWorkerOverrides.maxAgeMs ?? 25;
       }
       super(
@@ -896,6 +898,62 @@ it.effect("checkpoints at the frame threshold without spinning after a pinned at
         }),
     );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  { reader: "leaves", restarted: { log: 1, checkpointed: 0 } },
+  { reader: "stays", restarted: { log: 5, checkpointed: 3 } },
+])(
+  "finishes a checkpoint that a commit outran when the older reader $reader",
+  ({ reader, restarted }) =>
+    Effect.gen(function* () {
+      const { filename, other } = yield* makeTempDatabase;
+      other.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      yield* fakeCheckpointNotifications;
+      yield* Effect.acquireUseRelease(
+        Effect.sync(() => {
+          checkpointWorkerOverrides.frames = 4;
+          checkpointWorkerOverrides.finishFrames = 4;
+          checkpointWorkerOverrides.maxAgeMs = 60_000;
+        }),
+        () =>
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const worker = checkpointWorkers.at(-1)!;
+            const checked = yield* Queue.unbounded<{
+              readonly log: number;
+              readonly checkpointed: number;
+            }>();
+            const onMessage = (message: { type: string; log: number; checkpointed: number }) => {
+              if (message.type === "finish" && reader === "leaves") other.exec("COMMIT");
+              if (message.type !== "checked") return;
+              Queue.offerUnsafe(checked, { log: message.log, checkpointed: message.checkpointed });
+            };
+            worker.on("message", onMessage);
+            try {
+              for (const value of [1, 2, 3]) yield* sql`UPDATE counters SET value = ${value}`;
+              other.exec("BEGIN; SELECT * FROM counters");
+              yield* sql`UPDATE counters SET value = 4`;
+              vi.advanceTimersByTime(50);
+              assert.deepEqual(yield* Queue.take(checked), { log: 4, checkpointed: 3 });
+
+              // Queued behind the finish, so it is the write that restarts a fully copied WAL.
+              yield* sql`UPDATE counters SET value = 5`;
+              vi.advanceTimersByTime(50);
+              assert.deepEqual(yield* Queue.take(checked), restarted);
+              assert.deepEqual(yield* sql`PRAGMA busy_timeout`.values, [[5000]]);
+            } finally {
+              worker.off("message", onMessage);
+            }
+          }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true }))),
+        () =>
+          Effect.sync(() => {
+            checkpointWorkerOverrides.frames = undefined;
+            checkpointWorkerOverrides.finishFrames = undefined;
+            checkpointWorkerOverrides.maxAgeMs = undefined;
+          }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("keeps writes moving while an outside reader pins the WAL, then trims the WAL", () =>

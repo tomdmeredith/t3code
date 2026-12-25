@@ -823,24 +823,42 @@ const makeReader = Effect.fnUntraced(function* (filename: string, pool: { unavai
 // A checkpoint copies WAL pages into the database and syncs it. On the writer's thread every
 // write would wait for that sync, so a second connection checkpoints beside the writes.
 const CHECKPOINT_FRAMES = 4_000;
+// SQLite syncs the database file only when a checkpoint reaches the live end of the WAL. Steady
+// writes always outrun the worker, so past this size it syncs what it copied and the writer
+// finishes the short tail between transactions, letting the WAL restart before the backstop.
+const CHECKPOINT_FINISH_FRAMES = 12_000;
+// Finishing waits this long for reads older than the last commit, which would cut it short.
+const CHECKPOINT_FINISH_BUSY_MS = 100;
 // Under synchronous=NORMAL, app crashes lose nothing (WAL stays in the OS page cache), while
 // power loss or a kernel panic can roll back commits since the last completed checkpoint without
 // corruption. This targets a 30 s sync attempt; a pinned reader can delay sync indefinitely.
 const CHECKPOINT_MAX_AGE_MS = 30_000;
 const CHECKPOINT_NOTIFY_MS = 50;
 // If checkpoints fall behind constant writes, the writer checkpoints itself, delaying writes only.
-// Sized well above CHECKPOINT_FRAMES because PASSIVE runs during active writes leave a tail that
-// grows the WAL across passes until a quiet gap lets it reset.
+// Sized well above CHECKPOINT_FINISH_FRAMES so a long read or a slow disk can miss a finish.
 const WRITER_BACKSTOP_FRAMES = 20_000;
 
 const checkpointWorkerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
 const { DatabaseSync } = require("node:sqlite");
+const { fsyncSync, openSync } = require("node:fs");
 let db;
+let databaseFd;
 let frames;
 let passive;
 let deadline;
 let lastAttempt = 0;
+let lastFinish;
+// Never close this descriptor: closing any descriptor for a file drops every POSIX lock the process
+// holds on it, including SQLite's. If it cannot open, the writer's backstop still checkpoints.
+const openDatabaseFile = () => {
+  try {
+    databaseFd ??= openSync(workerData.filename, "r+");
+    return true;
+  } catch {
+    return false;
+  }
+};
 const check = (force) => {
   if (db === undefined) {
     db = new DatabaseSync(workerData.filename);
@@ -860,6 +878,17 @@ const check = (force) => {
     passive.get();
     state = frames.get();
     if (state.log >= 0 && state.log < lastAttempt) lastAttempt = 0;
+    // A longer tail means a reader pins the WAL or the disk fell behind; the next attempt retries.
+    const nearEnd = () =>
+      state.log > state.checkpointed && state.log - state.checkpointed < workerData.frames;
+    // While a reader blocks the finish and nothing new is written, trying again only costs flushes.
+    const worthFinishing = state.log >= workerData.finishFrames && state.log !== lastFinish;
+    if (worthFinishing && nearEnd() && openDatabaseFile()) {
+      lastFinish = state.log;
+      fsyncSync(databaseFd);
+      state = frames.get();
+      if (nearEnd()) parentPort.postMessage({ type: "finish" });
+    }
   }
   const pending = state.busy || state.log > state.checkpointed;
   if (force || attempted || !pending) {
@@ -891,7 +920,10 @@ const sqliteVersion = () => {
 };
 
 // Returns the writer's per-statement notification, or undefined when the writer checkpoints alone.
-const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
+const startCheckpointWorker = Effect.fnUntraced(function* (
+  filename: string,
+  finishOnWriter: Effect.Effect<void, SqlError.SqlError>,
+) {
   const warn = (reason: string) =>
     Effect.logWarning("SQLite checkpoint worker unavailable; the writer checkpoints its own WAL", {
       reason,
@@ -910,8 +942,11 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
         workerData: {
           filename,
           frames: CHECKPOINT_FRAMES,
+          finishFrames: CHECKPOINT_FINISH_FRAMES,
           maxAgeMs: CHECKPOINT_MAX_AGE_MS,
         },
+        // By default Node closes a worker's descriptors when it exits. See databaseFd.
+        trackUnmanagedFds: false,
       }),
   );
   if (Result.isFailure(started)) {
@@ -929,6 +964,9 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
   };
   worker.on("message", (message: { readonly type?: unknown; readonly message?: unknown }) => {
     if (message?.type === "failed") stop(String(message.message));
+    if (message?.type === "finish" && !stopped) {
+      runFork(Effect.catch(finishOnWriter, (error) => Effect.sync(() => stop(error.message))));
+    }
   });
   worker.on("error", (cause) => stop(cause.message));
   worker.on("exit", (code) => stop(`exited with code ${code}`));
@@ -1115,7 +1153,21 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
   if (writerWorker && options.readonly !== true) {
-    checkpointAfterWrite = yield* startCheckpointWorker(options.filename);
+    const pragma = (sql: string) => opened.executeUnprepared(`PRAGMA ${sql}`, [], undefined);
+    const finishCheckpoint = Effect.gen(function* () {
+      const [previous] = yield* pragma("busy_timeout");
+      yield* pragma(`busy_timeout = ${CHECKPOINT_FINISH_BUSY_MS}`);
+      yield* Effect.ensuring(
+        pragma("wal_checkpoint(FULL)"),
+        Effect.ignore(pragma(`busy_timeout = ${previous.timeout}`)),
+      );
+    });
+    // On the writer's own connection, writes queue behind the permit however slow the disk is. A
+    // lock held by the worker's connection would fail them with SQLITE_BUSY after busy_timeout.
+    checkpointAfterWrite = yield* startCheckpointWorker(
+      options.filename,
+      semaphore.withPermits(1)(finishCheckpoint),
+    );
     if (checkpointAfterWrite !== undefined) {
       yield* opened.executeUnprepared(
         `PRAGMA wal_autocheckpoint = ${WRITER_BACKSTOP_FRAMES}`,
