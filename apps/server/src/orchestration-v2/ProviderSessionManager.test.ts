@@ -284,6 +284,23 @@ const layerGatedToolCallSweepProjectionStore = (sweeps: ToolCallSweepGate) =>
     }),
   ).pipe(Layer.provide(layerTestStores));
 
+// A database that stops answering for every thread once `failing` is set.
+const layerFailingThreadProjectionStore = (failing: Ref.Ref<boolean>) =>
+  Layer.effect(
+    ProjectionStore.ProjectionStoreV2,
+    Effect.gen(function* () {
+      const delegate = yield* ProjectionStore.ProjectionStoreV2;
+      const missing = ThreadId.make("thread-that-does-not-exist");
+      return ProjectionStore.ProjectionStoreV2.of({
+        ...delegate,
+        getThread: (threadId) =>
+          Ref.get(failing).pipe(
+            Effect.flatMap((fails) => delegate.getThread(fails ? missing : threadId)),
+          ),
+      });
+    }),
+  ).pipe(Layer.provide(layerTestStores));
+
 const CodexCapabilities: OrchestrationV2ProviderCapabilities = CodexProviderCapabilities;
 const ExclusiveCapabilities: OrchestrationV2ProviderCapabilities = {
   ...CodexCapabilities,
@@ -353,6 +370,7 @@ function makeThreadCreatedEvent(input: {
   readonly projectId?: ProjectId;
   readonly delegatedBy?: ThreadId;
   readonly settled?: boolean;
+  readonly archived?: boolean;
   readonly toolOverrides?: ThreadToolOverrides;
 }) {
   return Effect.gen(function* () {
@@ -389,7 +407,7 @@ function makeThreadCreatedEvent(input: {
       forkedFrom: null,
       createdAt: input.now,
       updatedAt: input.now,
-      archivedAt: null,
+      archivedAt: input.archived ? input.now : null,
       settledOverride: input.settled ? "settled" : null,
       settledAt: input.settled ? input.now : null,
       lastVisitedAt: null,
@@ -463,7 +481,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly beforeOpen?: (input: {
       readonly providerSessionId: ProviderSessionId;
       readonly initialProviderItemIdentityVersion?: 2;
-    }) => Effect.Effect<void>;
+    }) => Effect.Effect<void, never, Scope.Scope>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
@@ -715,7 +733,7 @@ function layerTest(input: {
   readonly beforeOpen?: (input: {
     readonly providerSessionId: ProviderSessionId;
     readonly initialProviderItemIdentityVersion?: 2;
-  }) => Effect.Effect<void>;
+  }) => Effect.Effect<void, never, Scope.Scope>;
   readonly failReleaseEventWrites?: boolean;
   readonly flakyReleaseWrites?: FlakyReleaseWrites;
   readonly pauseAttachWrite?: Parameters<typeof layerPausingAttachEventSink>[0];
@@ -758,9 +776,11 @@ function layerTest(input: {
   /** Keeps recently used sessions on a machine with this memory. A timeout of 0 keeps none. */
   readonly recent?: {
     readonly memoryGb: number;
-    readonly pressure: Ref.Ref<HostPressure>;
+    /** Undefined runs without the service that reads it. */
+    readonly pressure: Ref.Ref<HostPressure> | undefined;
     readonly timeoutMs: number;
   };
+  readonly failingThreadReads?: Ref.Ref<boolean>;
 }) {
   const layerConfiguredEventSink =
     input.flakyReleaseWrites !== undefined
@@ -838,6 +858,7 @@ function layerTest(input: {
             viewedIdlePolicy: () => ({
               ...codexViewedIdlePolicy(),
               ...(input.recent!.timeoutMs > 0 && { recentTimeoutMs: input.recent!.timeoutMs }),
+              holdsResource: (toolName: string) => toolName === "browser",
             }),
           }),
         }),
@@ -908,7 +929,10 @@ function layerTest(input: {
           ...(input.toolCallSweepGate === undefined
             ? []
             : [layerGatedToolCallSweepProjectionStore(input.toolCallSweepGate)]),
-          ...(input.recent === undefined
+          ...(input.failingThreadReads === undefined
+            ? []
+            : [layerFailingThreadProjectionStore(input.failingThreadReads)]),
+          ...(input.recent?.pressure === undefined
             ? []
             : [
                 Layer.succeed(HostResources.HostResources, {
@@ -916,6 +940,10 @@ function layerTest(input: {
                   pressure: Stream.empty,
                   readPressure: Ref.get(input.recent.pressure),
                 }),
+              ]),
+          ...(input.recent === undefined
+            ? []
+            : [
                 Layer.succeed(
                   HostProcess.TotalMemoryBytes,
                   () => input.recent!.memoryGb * 1024 ** 3,
@@ -2101,6 +2129,7 @@ const withRecentSessions = Effect.fnUntraced(function* (
   input: {
     readonly memoryGb: number;
     readonly recentTimeoutMs?: number;
+    readonly withoutPressure?: boolean;
   } & Partial<Parameters<typeof layerTest>[0]>,
   run: (tools: {
     /** Opens a session of its own for a new thread. It is idle from here on. */
@@ -2109,9 +2138,14 @@ const withRecentSessions = Effect.fnUntraced(function* (
       thread?: {
         readonly delegatedBy?: ThreadId;
         readonly settled?: boolean;
+        readonly archived?: boolean;
         readonly viewed?: boolean;
       },
     ) => Effect.Effect<ProviderSessionId, never, Scope.Scope>;
+    /** Opens the thread's session again, as its next turn does. Returns the sessions started so far. */
+    readonly reopen: (name: string) => Effect.Effect<number>;
+    /** Reports a tool call and waits until the manager has handled it. */
+    readonly useTool: (name: string, toolName: string, status?: "running") => Effect.Effect<void>;
     readonly live: Effect.Effect<ReadonlyArray<string>>;
     readonly manager: ProviderSessionManager.ProviderSessionManagerV2["Service"];
     readonly pressure: Ref.Ref<HostPressure>;
@@ -2121,6 +2155,7 @@ const withRecentSessions = Effect.fnUntraced(function* (
 ) {
   const state = yield* Ref.make(emptyState);
   const pressure = yield* Ref.make<HostPressure>(CALM_HOST_PRESSURE);
+  const delivered = yield* Queue.unbounded<void>();
   const clock = yield* Clock.Clock;
   let shiftedMs = 0;
   const shiftedClock: Clock.Clock = {
@@ -2138,7 +2173,54 @@ const withRecentSessions = Effect.fnUntraced(function* (
     const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const viewers = yield* ThreadViewers.ThreadViewers;
     const opened = new Map<string, ProviderSessionId>();
+    const threadIdOf = (name: string) => ThreadId.make(`thread-recent-${name}`);
     yield* run({
+      reopen: (name) =>
+        manager
+          .open({
+            threadId: threadIdOf(name),
+            providerSessionId: opened.get(name)!,
+            modelSelection,
+            runtimePolicy,
+          })
+          .pipe(
+            Effect.scoped,
+            Effect.andThen(Ref.get(state)),
+            Effect.map(({ openCount }) => openCount),
+            Effect.provideService(Clock.Clock, shiftedClock),
+            Effect.orDie,
+          ),
+      useTool: Effect.fnUntraced(function* (name, toolName, status) {
+        const now = yield* DateTime.now;
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(opened.get(name)));
+        yield* Queue.offer(queue!, {
+          type: "turn_item.updated",
+          driver: CODEX_DRIVER,
+          turnItem: {
+            id: idAllocator.derive.turnItemFromProviderItem({
+              driver: CODEX_DRIVER,
+              nativeItemId: `${name}-${toolName}`,
+            }),
+            threadId: threadIdOf(name),
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            type: "dynamic_tool",
+            toolName,
+            input: {},
+            status: status ?? "completed",
+            title: null,
+            startedAt: now,
+            completedAt: status === "running" ? null : now,
+            updatedAt: now,
+          },
+        });
+        yield* Queue.take(delivered);
+      }),
       manager,
       pressure,
       shiftWallClock: (ms) => {
@@ -2146,7 +2228,7 @@ const withRecentSessions = Effect.fnUntraced(function* (
       },
       open: (name, thread) =>
         Effect.gen(function* () {
-          const threadId = ThreadId.make(`thread-recent-${name}`);
+          const threadId = threadIdOf(name);
           const now = yield* DateTime.now;
           const providerSessionId = yield* idAllocator.allocate.providerSession({
             providerInstanceId: modelSelection.instanceId,
@@ -2179,10 +2261,15 @@ const withRecentSessions = Effect.fnUntraced(function* (
       layerTest({
         state,
         capabilities: ExclusiveCapabilities,
+        runtime: {
+          onTurnItemDelivered: () => {
+            Queue.offerUnsafe(delivered, undefined);
+          },
+        },
         ...input,
         recent: {
           memoryGb: input.memoryGb,
-          pressure,
+          pressure: input.withoutPressure ? undefined : pressure,
           timeoutMs: input.recentTimeoutMs ?? 60 * 60_000,
         },
       }),
@@ -2223,6 +2310,161 @@ it.effect("ProviderSessionManagerV2 keeps no more when several sessions go idle 
   ),
 );
 
+it.effect(
+  "ProviderSessionManagerV2 keeps at most eight sessions, however much memory there is",
+  () =>
+    withRecentSessions({ memoryGb: 192 }, ({ open, live }) =>
+      Effect.gen(function* () {
+        const names = Array.from({ length: 9 }, (_, index) => `session-${index}`);
+        yield* Effect.forEach(names, (name) => open(name));
+        yield* TestClock.adjust("2 minutes");
+        assert.deepEqual(yield* live, names.slice(1));
+      }),
+    ),
+);
+
+it.effect("ProviderSessionManagerV2 does not count a working session as one it keeps", () =>
+  withRecentSessions({ memoryGb: 8 }, ({ open, live, manager }) =>
+    Effect.gen(function* () {
+      yield* open("kept");
+      yield* TestClock.adjust("1 minute");
+      const providerSessionId = yield* open("working");
+      yield* manager.holdForTurnStart(
+        {
+          providerSessionId,
+          providerThreadId: ProviderThreadId.make("provider-thread-working"),
+          runOrdinal: 1,
+        },
+        TestClock.adjust("10 minutes"),
+      );
+      assert.deepEqual(yield* live, ["kept", "working"]);
+    }),
+  ),
+);
+
+it.effect("ProviderSessionManagerV2 frees what a session's tool may hold as soon as before", () =>
+  withRecentSessions({ memoryGb: 8 }, ({ open, live, manager, useTool }) =>
+    Effect.gen(function* () {
+      yield* open("kept");
+      yield* useTool("kept", "own tool");
+      const providerSessionId = yield* open("browsing");
+      yield* useTool("browsing", "browser");
+      // A later turn without that tool does not close what the tool opened.
+      yield* manager.holdForTurnStart(
+        {
+          providerSessionId,
+          providerThreadId: ProviderThreadId.make("provider-thread-browsing"),
+          runOrdinal: 2,
+        },
+        useTool("browsing", "own tool"),
+      );
+      yield* TestClock.adjust("119 seconds");
+      assert.deepEqual(yield* live, ["kept", "browsing"]);
+      // It is the newer one of the two, and there is room for one.
+      yield* TestClock.adjust("1 second");
+      assert.deepEqual(yield* live, ["kept"]);
+    }),
+  ),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 lets the next thread have what an idle session's tool held",
+  () =>
+    Effect.gen(function* () {
+      const holder = yield* Ref.make<ProviderSessionId | undefined>(undefined);
+      yield* withRecentSessions(
+        {
+          memoryGb: 64,
+          // Its tool server locks something when the session starts, and frees it when that closes.
+          beforeOpen: ({ providerSessionId }) =>
+            Effect.acquireRelease(
+              Ref.update(holder, (current) => current ?? providerSessionId),
+              () =>
+                Ref.update(holder, (current) =>
+                  current === providerSessionId ? undefined : current,
+                ),
+            ),
+        },
+        ({ open, live, useTool }) =>
+          Effect.gen(function* () {
+            const first = yield* open("first");
+            yield* useTool("first", "browser");
+            assert.strictEqual(yield* Ref.get(holder), first);
+            yield* TestClock.adjust("150 seconds");
+            const second = yield* open("second");
+            assert.strictEqual(yield* Ref.get(holder), second);
+            assert.deepEqual(yield* live, ["second"]);
+          }),
+      );
+    }),
+);
+
+it.effect.each(["browser", "own tool"])(
+  "ProviderSessionManagerV2 never closes a session while its %s call runs",
+  (toolName) =>
+    Effect.gen(function* () {
+      const inBackground = yield* Ref.make(false);
+      yield* withRecentSessions(
+        { memoryGb: 64, hasPendingBackgroundWork: Ref.get(inBackground) },
+        ({ open, reopen, live, manager, useTool, shiftWallClock }) =>
+          Effect.gen(function* () {
+            const providerSessionId = yield* open("working");
+            yield* TestClock.adjust("11 minutes");
+            // Longer than any idle rule allows, with a sleep in between.
+            const outlast = Effect.gen(function* () {
+              yield* TestClock.adjust("30 minutes");
+              shiftWallClock(20 * 60_000);
+              assert.strictEqual(yield* reopen("working"), 1);
+              yield* TestClock.adjust("1 hour");
+              assert.deepEqual(yield* live, ["working"]);
+            });
+            yield* manager.holdForTurnStart(
+              {
+                providerSessionId,
+                providerThreadId: ProviderThreadId.make("provider-thread-working"),
+                runOrdinal: 1,
+              },
+              useTool("working", toolName, "running").pipe(
+                Effect.andThen(outlast),
+                // The turn ends, and the call goes on without it.
+                Effect.andThen(Ref.set(inBackground, true)),
+              ),
+            );
+            yield* outlast;
+            yield* Ref.set(inBackground, false);
+            yield* TestClock.adjust("2 minutes");
+            assert.deepEqual(yield* live, []);
+          }),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 closes sessions as before when it cannot read their threads",
+  () =>
+    Effect.gen(function* () {
+      const failingThreadReads = yield* Ref.make(false);
+      yield* withRecentSessions({ memoryGb: 64, failingThreadReads }, ({ open, live }) =>
+        Effect.gen(function* () {
+          yield* open("unreadable");
+          yield* Ref.set(failingThreadReads, true);
+          yield* TestClock.adjust("2 minutes");
+          assert.deepEqual(yield* live, []);
+        }),
+      );
+    }),
+);
+
+it.effect("ProviderSessionManagerV2 closes sessions as before when it cannot read memory", () =>
+  withRecentSessions({ memoryGb: 64, withoutPressure: true }, ({ open, live }) =>
+    Effect.gen(function* () {
+      yield* open("unknown-memory");
+      yield* TestClock.adjust("2 minutes");
+      assert.deepEqual(yield* live, []);
+    }),
+  ),
+);
+
 it.effect("ProviderSessionManagerV2 counts a kept session from its latest turn", () =>
   withRecentSessions({ memoryGb: 8 }, ({ open, live, manager }) =>
     Effect.gen(function* () {
@@ -2257,11 +2499,12 @@ it.effect("ProviderSessionManagerV2 closes idle subagents and settled threads as
       // None of these may push out the one session there is room for, viewed or not.
       const delegatedBy = ThreadId.make("thread-recent-parent");
       yield* open("settled", { settled: true });
+      yield* open("archived", { archived: true });
       yield* open("subagent", { delegatedBy });
       yield* open("viewed-settled", { settled: true, viewed: true });
       yield* open("viewed-subagent", { delegatedBy, viewed: true });
       yield* TestClock.adjust("119 seconds");
-      assert.lengthOf(yield* live, 5);
+      assert.lengthOf(yield* live, 6);
       yield* TestClock.adjust("1 second");
       assert.deepEqual(yield* live, ["parent", "viewed-settled", "viewed-subagent"]);
       yield* TestClock.adjust("6 minutes");
@@ -2295,6 +2538,31 @@ it.effect("ProviderSessionManagerV2 closes a kept session after the computer sle
       shiftWallClock(20 * 60_000);
       yield* TestClock.adjust("2 minutes");
       assert.deepEqual(yield* live, []);
+    }),
+  ),
+);
+
+it.effect("ProviderSessionManagerV2 replaces a kept session for a turn right after sleep", () =>
+  withRecentSessions({ memoryGb: 64 }, ({ open, reopen, manager, shiftWallClock }) =>
+    Effect.gen(function* () {
+      const providerSessionId = yield* open("asleep");
+      yield* TestClock.adjust("11 minutes");
+      assert.strictEqual(yield* reopen("asleep"), 1);
+      yield* manager.holdForTurnStart(
+        {
+          providerSessionId,
+          providerThreadId: ProviderThreadId.make("provider-thread-asleep"),
+          runOrdinal: 1,
+        },
+        TestClock.adjust("10 minutes"),
+      );
+      // A long turn is not sleep.
+      assert.strictEqual(yield* reopen("asleep"), 1);
+      yield* TestClock.adjust("11 minutes");
+      shiftWallClock(20 * 60_000);
+      // No timer has run since the computer woke up.
+      assert.strictEqual(yield* reopen("asleep"), 2);
+      assert.strictEqual(yield* reopen("asleep"), 2);
     }),
   ),
 );
@@ -2341,16 +2609,20 @@ it.effect("ProviderSessionManagerV2 counts one hour for a session that waits for
 );
 
 it.effect("ProviderSessionManagerV2 keeps a viewed session through a short sleep as before", () =>
-  withRecentSessions({ memoryGb: 64, recentTimeoutMs: 0 }, ({ open, live, shiftWallClock }) =>
-    Effect.gen(function* () {
-      yield* open("viewed", { viewed: true });
-      yield* TestClock.adjust("1 minute");
-      shiftWallClock(4 * 60_000);
-      yield* TestClock.adjust("2 minutes");
-      assert.deepEqual(yield* live, ["viewed"]);
-      yield* TestClock.adjust("2 minutes");
-      assert.deepEqual(yield* live, []);
-    }),
+  withRecentSessions(
+    { memoryGb: 64, recentTimeoutMs: 0 },
+    ({ open, reopen, live, shiftWallClock }) =>
+      Effect.gen(function* () {
+        yield* open("viewed", { viewed: true });
+        yield* open("used after waking", { viewed: true });
+        yield* TestClock.adjust("3 minutes");
+        shiftWallClock(3.5 * 60_000);
+        assert.strictEqual(yield* reopen("used after waking"), 2);
+        yield* TestClock.adjust("1 minute");
+        assert.deepEqual(yield* live, ["viewed", "used after waking"]);
+        yield* TestClock.adjust("1 minute");
+        assert.deepEqual(yield* live, ["used after waking"]);
+      }),
   ),
 );
 

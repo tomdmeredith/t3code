@@ -86,6 +86,13 @@ const withoutUsage = (capabilities: ClaudeCapabilitiesProbe): ClaudeCapabilities
   return result;
 };
 
+// Another tool server can hold a browser profile, a port or a file until its agent closes, whatever
+// kind it is. A workflow's agents use the same servers, and T3 may not see each of their calls.
+const claudeToolHoldsResource = (toolName: string) =>
+  (toolName.startsWith("mcp__") && !toolName.startsWith("mcp__t3-code__")) ||
+  toolName.startsWith("ReadMcpResource") ||
+  toolName === "Workflow";
+
 export type ClaudeDriverEnv =
   | ClaudeAdapterDriverEnv
   | ProviderHost.ProviderHost
@@ -209,6 +216,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       viewedIdlePolicy: () => ({
         timeoutMs: 8 * 60 * 1000,
         recentTimeoutMs: 60 * 60 * 1000,
+        holdsResource: claudeToolHoldsResource,
         invalidated: Effect.never,
       }),
       getCapabilities: () => Effect.succeed(ClaudeProviderCapabilities),

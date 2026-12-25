@@ -423,6 +423,10 @@ interface LiveSessionEntry {
   readonly busyTurns: ReadonlySet<string>;
   readonly idleFiber: Fiber.Fiber<unknown, unknown> | null;
   readonly idleSinceMs: number | null;
+  /** Set for good once it used a tool that may hold what only one process can have. */
+  readonly mayHoldResource: Ref.Ref<boolean>;
+  /** When the next idle check of a session kept for being recent is due, by the wall clock. */
+  readonly recentCheckDueMs: Ref.Ref<number | null>;
   readonly pinnedSinceMs: number | null;
   /** Keyed by native thread: a fresh session leaves the replaced one to unload on its own timer. */
   readonly idleThreadUnloads: ReadonlyMap<ProviderThreadId, IdleThreadUnload>;
@@ -780,22 +784,26 @@ export const layerWithOptions = (
         MAX_RECENT_SESSIONS,
         Math.max(1, Math.round(totalMemoryBytes / MEMORY_BYTES_PER_RECENT_SESSION)),
       );
-      const mayStayRecent = (entry: LiveSessionEntry) =>
-        entry.viewedIdlePolicy?.recentTimeoutMs === undefined ||
-        entry.busyTurns.size > 0 ||
-        entry.idleSinceMs === null
-          ? Effect.succeed(false)
-          : Effect.forEach(entry.attachedThreadIds, projectionStore.getThread).pipe(
-              Effect.map((threads) =>
-                threads.every(
-                  (thread) =>
-                    thread.lineage.relationshipToParent !== "subagent" &&
-                    thread.archivedAt === null &&
-                    thread.settledAt === null,
-                ),
-              ),
-              Effect.orElseSucceed(() => false),
-            );
+      const mayStayRecent = Effect.fnUntraced(
+        function* (entry: LiveSessionEntry) {
+          if (
+            entry.viewedIdlePolicy?.recentTimeoutMs === undefined ||
+            entry.busyTurns.size > 0 ||
+            entry.idleSinceMs === null ||
+            (yield* Ref.get(entry.mayHoldResource))
+          ) {
+            return false;
+          }
+          const threads = yield* Effect.forEach(entry.attachedThreadIds, projectionStore.getThread);
+          return threads.every(
+            (thread) =>
+              thread.lineage.relationshipToParent !== "subagent" &&
+              thread.archivedAt === null &&
+              thread.settledAt === null,
+          );
+        },
+        Effect.orElseSucceed(() => false),
+      );
       /** Whether this idle session is among the few most recently used ones that memory has room for. */
       const isRecentlyUsed = Effect.fnUntraced(function* (entry: LiveSessionEntry) {
         if (Option.isNone(hostResources) || !(yield* mayStayRecent(entry))) return false;
@@ -837,7 +845,8 @@ export const layerWithOptions = (
             if (startedAt === undefined || !policy) break;
             // A requested update closes this process anyway, so nothing keeps it warm any longer.
             if (requestIdleRelease && (yield* Deferred.isDone(requestIdleRelease))) break;
-            const idleMs = (yield* Clock.currentTimeMillis) - startedAt;
+            const now = yield* Clock.currentTimeMillis;
+            const idleMs = now - startedAt;
             let remaining = isViewed(entry, providerThreadId) ? policy.timeoutMs - idleMs : 0;
             // Its connection to the model can die during sleep without the agent noticing.
             const slept = idleMs > waitedMs + IDLE_CHECK_SLACK_MS;
@@ -845,9 +854,11 @@ export const layerWithOptions = (
               providerThreadId === undefined && !slept
                 ? (policy.recentTimeoutMs ?? 0) - Math.max(idleMs, waitedMs)
                 : 0;
-            if (recentMs > remaining && (yield* isRecentlyUsed(entry))) remaining = recentMs;
+            const recent = recentMs > remaining && (yield* isRecentlyUsed(entry));
+            if (recent) remaining = recentMs;
             if (remaining <= 0) break;
             const pause = Math.min(timeout, remaining);
+            yield* Ref.set(entry.recentCheckDueMs, recent ? now + pause : null);
             const invalidated = yield* policy.invalidated.pipe(Effect.timeoutOption(pause));
             if (Option.isSome(invalidated)) break;
             waitedMs += pause;
@@ -2337,6 +2348,7 @@ export const layerWithOptions = (
           });
           if (previous === undefined) return;
           yield* cancelIdleFiber(previous);
+          yield* Ref.set(entry.recentCheckDueMs, null);
           yield* checkWhenIdle(
             entry.runtime,
             releaseIfStillIdle({ providerSessionId, idleFiber }),
@@ -3771,6 +3783,11 @@ export const layerWithOptions = (
             }
             const tracked = retryStalls.track(nativeEvent);
             const event = tracked.event;
+            const holdsResource =
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "dynamic_tool" &&
+              event.turnItem.toolName !== null &&
+              entry.viewedIdlePolicy?.holdsResource?.(event.turnItem.toolName) === true;
             const armRetryStall = retryStalls.update(tracked);
             const releaseLiveOutput =
               event.type === "turn_item.updated" &&
@@ -3790,6 +3807,7 @@ export const layerWithOptions = (
               if (lastSessionStatus === "stopped") stoppedByProvider = true;
             }
             return armRetryStall.pipe(
+              Effect.andThen(holdsResource ? Ref.set(entry.mayHoldResource, true) : Effect.void),
               Effect.andThen(
                 event.type === "provider_session.updated"
                   ? sessionUpdates.persist(event)
@@ -4063,7 +4081,15 @@ export const layerWithOptions = (
                 // A session that is kept waits this once, then has a new connection.
                 existing?.internetAddressByThread.set(input.threadId, dead ? now : last);
               }
-              if (existing?.runtime.programReplaced && (yield* existing.runtime.programReplaced)) {
+              // A computer that just woke up can start a turn before the idle check sees the sleep.
+              const recentCheckDueMs = existing && (yield* Ref.get(existing.recentCheckDueMs));
+              const slept =
+                typeof recentCheckDueMs === "number" &&
+                (yield* Clock.currentTimeMillis) > recentCheckDueMs + IDLE_CHECK_SLACK_MS;
+              if (
+                slept ||
+                (existing?.runtime.programReplaced && (yield* existing.runtime.programReplaced))
+              ) {
                 // Read again: a turn or activity can have changed the entry during the file check.
                 const latest = (yield* Ref.get(sessions)).get(key);
                 const openedElsewhere = [...(latest?.openScopes ?? [])].some(
@@ -4268,6 +4294,8 @@ export const layerWithOptions = (
                 busyTurns: new Set(),
                 idleFiber: null,
                 idleSinceMs: null,
+                mayHoldResource: yield* Ref.make(false),
+                recentCheckDueMs: yield* Ref.make<number | null>(null),
                 pinnedSinceMs: null,
                 idleThreadUnloads: new Map(),
                 internetAddressByThread: new Map(),
