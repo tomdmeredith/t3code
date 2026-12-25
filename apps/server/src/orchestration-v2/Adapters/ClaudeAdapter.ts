@@ -7245,8 +7245,27 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // Reading skills costs hundreds of file reads on large installs, so a plain message goes to
         // Claude on this session's last read, which is refreshed once the message is sent.
         let sessionSkills:
-          | { readonly cwd: string | null; readonly skills: ReadonlyMap<string, ClaudeSkillTarget> }
+          | {
+              readonly cwd: string | null;
+              readonly skills: ReadonlyMap<string, ClaudeSkillTarget>;
+              readonly read: number;
+            }
           | undefined;
+        let skillReads = 0;
+        /** Keeps the result for later turns, unless a read that started later already has. */
+        const readSessionSkills = (cwd: string | null) =>
+          Effect.suspend(() => {
+            const read = ++skillReads;
+            return userInvocableSkills(cwd).pipe(
+              Effect.tap((skills) =>
+                Effect.sync(() => {
+                  if (read > (sessionSkills?.read ?? 0)) sessionSkills = { cwd, skills, read };
+                }),
+              ),
+            );
+          });
+        const skillRereads = yield* Semaphore.make(1);
+        let latestSkillTurn: string | undefined;
         const taskOutputTails = new Map<
           string,
           { readonly fiber: Fiber.Fiber<void>; readonly stop: Deferred.Deferred<void> }
@@ -17079,19 +17098,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             // Plain prompts can launch Claude while skill discovery runs; promotion still needs the
             // installed names cached before the turn begins accepting steers.
             const { cwd } = turnInput.runtimePolicy;
-            const cacheTurnSkills = (skills: ReadonlyMap<string, ClaudeSkillTarget>) =>
+            const setTurnSkills = (skills: ReadonlyMap<string, ClaudeSkillTarget>) =>
               Effect.sync(() => {
-                sessionSkills = { cwd, skills };
                 runningTurnSkills.set(turnInput.providerThread.id, { providerTurnId, skills });
               });
-            const loadTurnSkills = userInvocableSkills(cwd).pipe(Effect.tap(cacheTurnSkills));
-            const refreshTurnSkills = userInvocableSkills(cwd).pipe(
-              Effect.tap((skills) =>
-                runningTurnSkills.get(turnInput.providerThread.id)?.providerTurnId ===
-                providerTurnId
-                  ? cacheTurnSkills(skills)
-                  : Effect.void,
-              ),
+            const loadTurnSkills = Effect.suspend(() => {
+              latestSkillTurn = providerTurnId;
+              return readSessionSkills(cwd);
+            }).pipe(Effect.tap(setTurnSkills));
+            // One at a time. A turn that waited does not read again if a later one does.
+            const rereadSkills = skillRereads.withPermit(
+              Effect.gen(function* () {
+                if (latestSkillTurn !== providerTurnId) return;
+                const skills = yield* readSessionSkills(cwd);
+                // This turn may be over by now, and the next one running on the older list.
+                const running = runningTurnSkills.get(turnInput.providerThread.id);
+                if (running !== undefined && sessionSkills?.skills === skills) {
+                  runningTurnSkills.set(turnInput.providerThread.id, { ...running, skills });
+                }
+              }),
             );
             const needsSkillsBeforeMessage =
               promptUuid !== null &&
@@ -17173,7 +17198,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   ? Effect.void
                   : reusableSkills === undefined
                     ? loadTurnSkills
-                    : cacheTurnSkills(reusableSkills),
+                    : setTurnSkills(reusableSkills),
               ],
               { concurrency: "unbounded" },
             );
@@ -17401,7 +17426,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               yield* attachTurn;
               yield* offerUserMessage;
               if (reusableSkills !== undefined) {
-                yield* Effect.forkIn(refreshTurnSkills, sessionScope);
+                latestSkillTurn = providerTurnId;
+                yield* Effect.forkIn(rereadSkills, sessionScope);
               }
               return;
             }
