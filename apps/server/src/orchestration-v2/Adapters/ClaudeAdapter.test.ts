@@ -4345,17 +4345,24 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
         release: yield* Deferred.make<void>(),
       });
     }
+    const scanned = path.join(path.basename(homePath), "skills", "review", "SKILL.md");
     let scans = 0;
+    let rejectNextOffer = false;
     const h = yield* makeClaudeHarness({
       settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath },
       runtimePolicy: { cwd: homePath },
+      query: {
+        onOffer: () => {
+          if (!rejectNextOffer) return Effect.void;
+          rejectNextOffer = false;
+          return Effect.fail(claudeRunnerError("offer", "rejected offer"));
+        },
+      },
       fileSystem: {
         ...fs,
         readFileString: (file, encoding) =>
           Effect.suspend(() => {
-            const gate = file.endsWith(path.join("review", "SKILL.md"))
-              ? gates.get(++scans)
-              : undefined;
+            const gate = file.endsWith(scanned) ? gates.get(++scans) : undefined;
             return gate === undefined
               ? fs.readFileString(file, encoding)
               : Deferred.succeed(gate.started, undefined).pipe(
@@ -4371,6 +4378,11 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       install,
       started: (scan: number) => Deferred.await(gates.get(scan)!.started),
       release: (scan: number) => Deferred.succeed(gates.get(scan)!.release, undefined),
+      failTurn: Effect.fnUntraced(function* (text: string) {
+        rejectNextOffer = true;
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(h.startTurn(text))));
+        yield* h.finishTurn();
+      }),
       knows: (name: string) =>
         h.adapter.needsOwnTurn!({
           text: `then $${name} it`,
@@ -4410,6 +4422,31 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       assert.isTrue(yield* h.knows("late"));
       yield* h.release(4);
     }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "a waiting skill reread outlasts a message that fails to send and a read that hangs",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeSkillScanHarness([2, 3, 4]);
+        yield* h.startTurn("First.");
+        yield* h.finishTurn();
+        yield* h.startTurn("Second.");
+        yield* h.started(2);
+        yield* h.finishTurn();
+        yield* h.install("ship");
+        yield* h.startTurn("Third.");
+        yield* h.finishTurn();
+        yield* h.failTurn("Fourth, not sent.");
+        yield* TestClock.adjust("30 seconds");
+
+        yield* h.started(3);
+        yield* h.release(3);
+        yield* h.startTurn("Fifth.");
+        yield* h.started(4);
+        assert.isTrue(yield* h.knows("ship"));
+        yield* h.release(4);
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect("an older skill reread does not replace what a later turn read in another folder", () =>

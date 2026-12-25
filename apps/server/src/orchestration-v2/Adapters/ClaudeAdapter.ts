@@ -505,6 +505,7 @@ const CLAUDE_LIVE_SELECTION_TIMEOUT_MS = 10_000;
 const CLAUDE_STDERR_TAIL_LENGTH = 2_048;
 // The process group is killed on exit, so its stderr closes promptly.
 const CLAUDE_STDERR_DRAIN_TIMEOUT = Duration.seconds(1);
+const CLAUDE_SKILL_REREAD_TIMEOUT = "30 seconds";
 // How often a working CLI's process tree is recorded when no agent scope will stop what it leaves.
 const CLAUDE_DESCENDANT_POLL = "1 second";
 // Names one CLI in the environment of every process it starts, so a detached job is found by it.
@@ -17106,7 +17107,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               latestSkillTurn = providerTurnId;
               return readSessionSkills(cwd);
             }).pipe(Effect.tap(setTurnSkills));
-            // One at a time. A turn that waited does not read again if a later one does.
+            // One at a time. A turn that waited does not read again if a later one does, and a read
+            // that hangs, as on a lost network drive, does not hold up the ones after it.
             const rereadSkills = skillRereads.withPermit(
               Effect.gen(function* () {
                 if (latestSkillTurn !== providerTurnId) return;
@@ -17116,7 +17118,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 if (running !== undefined && sessionSkills?.skills === skills) {
                   runningTurnSkills.set(turnInput.providerThread.id, { ...running, skills });
                 }
-              }),
+              }).pipe(Effect.timeoutOption(CLAUDE_SKILL_REREAD_TIMEOUT)),
             );
             const needsSkillsBeforeMessage =
               promptUuid !== null &&
