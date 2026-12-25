@@ -505,6 +505,7 @@ const CLAUDE_LIVE_SELECTION_TIMEOUT_MS = 10_000;
 const CLAUDE_STDERR_TAIL_LENGTH = 2_048;
 // The process group is killed on exit, so its stderr closes promptly.
 const CLAUDE_STDERR_DRAIN_TIMEOUT = Duration.seconds(1);
+const CLAUDE_SKILL_REREAD_TIMEOUT = "30 seconds";
 // How often a working CLI's process tree is recorded when no agent scope will stop what it leaves.
 const CLAUDE_DESCENDANT_POLL = "1 second";
 // Names one CLI in the environment of every process it starts, so a detached job is found by it.
@@ -7194,7 +7195,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );
-  // The skills each running turn loaded at its start, so promotion can check a message without disk I/O.
+  // The skills each running turn last loaded, so promotion can check a message without disk I/O.
   const runningTurnSkills = new Map<
     string,
     { readonly providerTurnId: string; readonly skills: ReadonlyMap<string, ClaudeSkillTarget> }
@@ -7242,6 +7243,30 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         );
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const activeTurn = yield* Ref.make<ActiveClaudeTurnContext | null>(null);
+        // Reading skills costs hundreds of file reads on large installs, so a plain message goes to
+        // Claude on this session's last read, which is refreshed once the message is sent.
+        let sessionSkills:
+          | {
+              readonly cwd: string | null;
+              readonly skills: ReadonlyMap<string, ClaudeSkillTarget>;
+              readonly read: number;
+            }
+          | undefined;
+        let skillReads = 0;
+        /** Keeps the result for later turns, unless a read that started later already has. */
+        const readSessionSkills = (cwd: string | null) =>
+          Effect.suspend(() => {
+            const read = ++skillReads;
+            return userInvocableSkills(cwd).pipe(
+              Effect.tap((skills) =>
+                Effect.sync(() => {
+                  if (read > (sessionSkills?.read ?? 0)) sessionSkills = { cwd, skills, read };
+                }),
+              ),
+            );
+          });
+        const skillRereads = yield* Semaphore.make(1);
+        let latestSkillTurn: string | undefined;
         const taskOutputTails = new Map<
           string,
           { readonly fiber: Fiber.Fiber<void>; readonly stop: Deferred.Deferred<void> }
@@ -17073,15 +17098,27 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }
             // Plain prompts can launch Claude while skill discovery runs; promotion still needs the
             // installed names cached before the turn begins accepting steers.
-            const loadTurnSkills = userInvocableSkills(turnInput.runtimePolicy.cwd).pipe(
-              Effect.tap((loaded) =>
-                Effect.sync(() => {
-                  runningTurnSkills.set(turnInput.providerThread.id, {
-                    providerTurnId,
-                    skills: loaded,
-                  });
-                }),
-              ),
+            const { cwd } = turnInput.runtimePolicy;
+            const setTurnSkills = (skills: ReadonlyMap<string, ClaudeSkillTarget>) =>
+              Effect.sync(() => {
+                runningTurnSkills.set(turnInput.providerThread.id, { providerTurnId, skills });
+              });
+            const loadTurnSkills = Effect.suspend(() => {
+              latestSkillTurn = providerTurnId;
+              return readSessionSkills(cwd);
+            }).pipe(Effect.tap(setTurnSkills));
+            // One at a time. A turn that waited does not read again if a later one does, and a read
+            // that hangs, as on a lost network drive, does not hold up the ones after it.
+            const rereadSkills = skillRereads.withPermit(
+              Effect.gen(function* () {
+                if (latestSkillTurn !== providerTurnId) return;
+                const skills = yield* readSessionSkills(cwd);
+                // This turn may be over by now, and the next one running on the older list.
+                const running = runningTurnSkills.get(turnInput.providerThread.id);
+                if (running !== undefined && sessionSkills?.skills === skills) {
+                  runningTurnSkills.set(turnInput.providerThread.id, { ...running, skills });
+                }
+              }).pipe(Effect.timeoutOption(CLAUDE_SKILL_REREAD_TIMEOUT)),
             );
             const needsSkillsBeforeMessage =
               promptUuid !== null &&
@@ -17149,10 +17186,21 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
                       Effect.provideService(Path.Path, path),
                     );
+            const reusableSkills =
+              promptUuid !== null &&
+              !turnInput.resume &&
+              !needsSkillsBeforeMessage &&
+              sessionSkills?.cwd === cwd
+                ? sessionSkills.skills
+                : undefined;
             const [querySession] = yield* Effect.all(
               [
                 openQuery(turnInput, nativeThreadId, queryPolicy),
-                promptUuid !== null && !needsSkillsBeforeMessage ? loadTurnSkills : Effect.void,
+                promptUuid === null || needsSkillsBeforeMessage
+                  ? Effect.void
+                  : reusableSkills === undefined
+                    ? loadTurnSkills
+                    : setTurnSkills(reusableSkills),
               ],
               { concurrency: "unbounded" },
             );
@@ -17379,6 +17427,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               yield* turnInput.onPromptOffer ?? Effect.void;
               yield* attachTurn;
               yield* offerUserMessage;
+              if (reusableSkills !== undefined) {
+                latestSkillTurn = providerTurnId;
+                yield* Effect.forkIn(rereadSkills, sessionScope);
+              }
               return;
             }
             // Transcript reads suspend replay; hold SDK frames until the buffer is applied to preserve order.

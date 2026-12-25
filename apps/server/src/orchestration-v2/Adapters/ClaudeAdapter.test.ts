@@ -4324,6 +4324,160 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  /** Holds the numbered scans of the installed skills until they are released. */
+  const makeSkillScanHarness = Effect.fnUntraced(function* (held: ReadonlyArray<number>) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const homePath = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-skill-reads-" });
+    const install = Effect.fnUntraced(function* (name: string, folder = "skills") {
+      const dir = path.join(homePath, folder, name);
+      yield* fs.makeDirectory(dir, { recursive: true });
+      yield* fs.writeFileString(path.join(dir, "SKILL.md"), `---\nname: ${name}\n---\nDo it.\n`);
+    });
+    yield* install("review");
+    const gates = new Map<
+      number,
+      { readonly started: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
+    >();
+    for (const scan of held) {
+      gates.set(scan, {
+        started: yield* Deferred.make<void>(),
+        release: yield* Deferred.make<void>(),
+      });
+    }
+    const scanned = path.join(path.basename(homePath), "skills", "review", "SKILL.md");
+    let scans = 0;
+    let rejectNextOffer = false;
+    const h = yield* makeClaudeHarness({
+      settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath },
+      runtimePolicy: { cwd: homePath },
+      query: {
+        onOffer: () => {
+          if (!rejectNextOffer) return Effect.void;
+          rejectNextOffer = false;
+          return Effect.fail(claudeRunnerError("offer", "rejected offer"));
+        },
+      },
+      fileSystem: {
+        ...fs,
+        readFileString: (file, encoding) =>
+          Effect.suspend(() => {
+            const gate = file.endsWith(scanned) ? gates.get(++scans) : undefined;
+            return gate === undefined
+              ? fs.readFileString(file, encoding)
+              : Deferred.succeed(gate.started, undefined).pipe(
+                  Effect.andThen(Deferred.await(gate.release)),
+                  Effect.andThen(fs.readFileString(file, encoding)),
+                );
+          }),
+      },
+    });
+    return {
+      ...h,
+      homePath,
+      install,
+      started: (scan: number) => Deferred.await(gates.get(scan)!.started),
+      release: (scan: number) => Deferred.succeed(gates.get(scan)!.release, undefined),
+      failTurn: Effect.fnUntraced(function* (text: string) {
+        rejectNextOffer = true;
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(h.startTurn(text))));
+        yield* h.finishTurn();
+      }),
+      knows: (name: string) =>
+        h.adapter.needsOwnTurn!({
+          text: `then $${name} it`,
+          providerThreadId: h.providerThread.id,
+        }),
+    };
+  });
+
+  it.effect("sends a plain message before it rereads the skills, one reread at a time", () =>
+    Effect.gen(function* () {
+      const h = yield* makeSkillScanHarness([2, 3, 4]);
+      yield* h.startTurn("First.");
+      assert.isTrue(yield* h.knows("review"));
+      yield* h.finishTurn();
+      assert.isFalse(yield* h.knows("review"));
+
+      yield* h.install("ship");
+      yield* h.startTurn("Second.");
+      assert.lengthOf(h.claude.offers(), 2);
+      assert.isTrue(yield* h.knows("review"));
+      yield* h.started(2);
+      yield* h.finishTurn();
+      yield* h.install("late");
+      yield* h.startTurn("Third.");
+      yield* h.finishTurn();
+      yield* h.startTurn("Fourth.");
+      assert.isFalse(yield* h.knows("ship"));
+
+      // A reread starts only once the one before it is done, here the second turn's.
+      yield* h.release(2);
+      yield* h.started(3);
+      assert.isTrue(yield* h.knows("ship"));
+      yield* h.finishTurn();
+      yield* h.startTurn("Fifth.");
+      yield* h.release(3);
+      yield* h.started(4);
+      assert.isTrue(yield* h.knows("late"));
+      yield* h.release(4);
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "a waiting skill reread outlasts a message that fails to send and a read that hangs",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeSkillScanHarness([2, 3, 4]);
+        yield* h.startTurn("First.");
+        yield* h.finishTurn();
+        yield* h.startTurn("Second.");
+        yield* h.started(2);
+        yield* h.finishTurn();
+        yield* h.install("ship");
+        yield* h.startTurn("Third.");
+        yield* h.finishTurn();
+        yield* h.failTurn("Fourth, not sent.");
+        yield* TestClock.adjust("30 seconds");
+
+        yield* h.started(3);
+        yield* h.release(3);
+        yield* h.startTurn("Fifth.");
+        yield* h.started(4);
+        assert.isTrue(yield* h.knows("ship"));
+        yield* h.release(4);
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("an older skill reread does not replace what a later turn read in another folder", () =>
+    Effect.gen(function* () {
+      const h = yield* makeSkillScanHarness([2, 4, 5]);
+      yield* h.install("ship", "project/.claude/skills");
+      const inProject = { runtimePolicy: { cwd: `${h.homePath}/project` } };
+      yield* h.startTurn("First.");
+      yield* h.finishTurn();
+      yield* h.startTurn("Second.");
+      yield* h.started(2);
+      yield* h.finishTurn();
+      yield* h.startTurn("Third.");
+      yield* h.finishTurn();
+      yield* h.startTurn("Fourth, elsewhere.", inProject);
+      assert.isTrue(yield* h.knows("ship"));
+      yield* h.release(2);
+      yield* h.finishTurn();
+      yield* h.startTurn("Fifth.", inProject);
+
+      yield* h.started(4);
+      assert.isTrue(yield* h.knows("ship"));
+      yield* h.finishTurn();
+      yield* h.startTurn("Sixth.", inProject);
+      yield* h.release(4);
+      yield* h.started(5);
+      assert.isTrue(yield* h.knows("ship"));
+      yield* h.release(5);
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("sends a leading path as literal text without disabling slash commands", () =>
     Effect.gen(function* () {
       const h = yield* makeClaudeHarness({ modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION });
