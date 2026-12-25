@@ -123,7 +123,7 @@ it.effect(
     }),
 );
 
-it.effect("a failed background preparation can retry only after a checkpoint succeeds", () =>
+it.effect("a failed preparation retries after a checkpoint succeeds, or hours later", () =>
   Effect.gen(function* () {
     const cwd = "/repo/slow";
     const timeout = new VcsProcessTimeoutError({
@@ -187,6 +187,11 @@ it.effect("a failed background preparation can retry only after a checkpoint suc
       assert.strictEqual((yield* capture(4)).status, "error");
       yield* TestClock.adjust(0);
       assert.strictEqual(yield* Ref.get(attempts), 2);
+
+      yield* TestClock.adjust("6 hours");
+      assert.strictEqual((yield* capture(5)).status, "error");
+      yield* TestClock.adjust(0);
+      assert.strictEqual(yield* Ref.get(attempts), 3);
     }).pipe(Effect.provide(layerTest));
   }),
 );

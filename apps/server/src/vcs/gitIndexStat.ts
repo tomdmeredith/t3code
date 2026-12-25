@@ -405,13 +405,99 @@ export function restatIndex(
     view.setUint32(offset + 32, stat.gid);
     view.setUint32(offset + 36, stat.size);
   }
-  bytes.set(
-    NodeCrypto.createHash("sha1")
-      .update(bytes.subarray(0, bytes.length - SHA1_BYTES))
-      .digest(),
-    bytes.length - SHA1_BYTES,
-  );
+  return sealIndex(bytes);
+}
+
+function sealIndex(bytes: Uint8Array): Uint8Array {
+  const bodyEnd = bytes.length - SHA1_BYTES;
+  bytes.set(NodeCrypto.createHash("sha1").update(bytes.subarray(0, bodyEnd)).digest(), bodyEnd);
   return bytes;
+}
+
+export interface IndexEntry {
+  readonly path: string;
+  readonly mode: number;
+  readonly oid: string;
+  /** The entry as Git wrote it: stat data, mode, object, flags, name and padding. */
+  readonly bytes: Uint8Array;
+}
+
+/** The entries of a SHA-1 v2/v3 index, or null when it holds more than its entry list says. */
+export function readIndexEntries(bytes: Uint8Array): ReadonlyArray<IndexEntry> | null {
+  const cursor = openIndex(bytes);
+  if (cursor === null) return null;
+  const entries: Array<IndexEntry> = [];
+  while (cursor.index < cursor.count) {
+    if (!advanceIndexEntry(cursor, true)) return null;
+    const { entryOffset, nameStart, nameEnd } = cursor;
+    entries.push({
+      path: decoder.decode(bytes.subarray(nameStart, nameEnd)),
+      mode: cursor.view.getUint32(entryOffset + 24),
+      oid: NodeBuffer.Buffer.from(bytes.subarray(entryOffset + 40, entryOffset + 60)).toString(
+        "hex",
+      ),
+      bytes: bytes.subarray(entryOffset, cursor.offset),
+    });
+  }
+  return validateIndexExtensions(cursor, ENTRY_LIST_UNSAFE_EXTENSIONS) ? entries : null;
+}
+
+/** An index of these entries and nothing else, so Git works out again what extensions cached. */
+export function writeIndexEntries(entries: ReadonlyArray<IndexEntry>): Uint8Array {
+  const isExtended = ({ bytes }: IndexEntry) => (bytes[60]! & (FLAG_EXTENDED >> 8)) !== 0;
+  // Padding is NUL, which sorts a name before the longer ones it starts, as Git does.
+  const nameOf = (entry: IndexEntry) =>
+    entry.bytes.subarray(ENTRY_FIXED_BYTES + (isExtended(entry) ? 2 : 0));
+  const sorted = entries.toSorted((left, right) =>
+    NodeBuffer.Buffer.compare(nameOf(left), nameOf(right)),
+  );
+  const body = sorted.reduce((total, { bytes }) => total + bytes.length, 0);
+  const index = new Uint8Array(12 + body + SHA1_BYTES);
+  const view = new DataView(index.buffer);
+  index.set(encoder.encode("DIRC"));
+  view.setUint32(4, sorted.some(isExtended) ? 3 : 2);
+  view.setUint32(8, sorted.length);
+  let offset = 12;
+  for (const { bytes } of sorted) {
+    index.set(bytes, offset);
+    offset += bytes.length;
+  }
+  return sealIndex(index);
+}
+
+const statView = ({ bytes }: IndexEntry) => new DataView(bytes.buffer, bytes.byteOffset, 40);
+
+/** The entry without its stat data, so Git reads the file again. */
+export function forgetEntryStat(entry: IndexEntry): IndexEntry {
+  const bytes = new Uint8Array(entry.bytes);
+  bytes.fill(0, 0, 24);
+  bytes.fill(0, 28, 40);
+  return { ...entry, bytes };
+}
+
+export function indexEntryTimes(entry: IndexEntry) {
+  const view = statView(entry);
+  return {
+    changed: { seconds: view.getUint32(0), nanoseconds: view.getUint32(4) },
+    mtimeSeconds: view.getUint32(8),
+    dev: view.getUint32(16),
+  };
+}
+
+/** Whether a file still has every bit of stat data its entry records, except its type. */
+export function indexEntryMatches(entry: IndexEntry, stat: IndexEntryStat): boolean {
+  const view = statView(entry);
+  return (
+    view.getUint32(0) === stat.ctimeSeconds &&
+    view.getUint32(4) === stat.ctimeNanoseconds &&
+    view.getUint32(8) === stat.mtimeSeconds &&
+    view.getUint32(12) === stat.mtimeNanoseconds &&
+    view.getUint32(16) === stat.dev &&
+    view.getUint32(20) === stat.ino &&
+    view.getUint32(28) === stat.uid &&
+    view.getUint32(32) === stat.gid &&
+    view.getUint32(36) === stat.size
+  );
 }
 
 const U32 = 0xffff_ffffn;

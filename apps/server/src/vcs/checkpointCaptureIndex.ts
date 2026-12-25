@@ -7,7 +7,6 @@ import type * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { VcsCheckpointStorageError } from "@t3tools/contracts/vcs";
-import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 
 import { IN_PROCESS_INDEX_DIFF_MAX_BYTES, indexHasAdditionalEntries } from "./gitIndexStat.ts";
 import type * as VcsDriver from "./VcsDriver.ts";
@@ -36,8 +35,6 @@ const Meta = Schema.Struct({
   tree: Schema.String,
   checksum: Schema.optionalKey(Schema.NullOr(Schema.String)),
   fingerprint: Schema.String,
-  /** Paths the capture left as HEAD has them. */
-  excludePaths: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 const MetaJson = Schema.fromJsonString(Meta);
 const decodeMeta = Schema.decodeEffect(MetaJson);
@@ -46,7 +43,7 @@ const encodeMeta = Schema.encodeEffect(MetaJson);
 /** The capture index no longer matches what a rebuilt index would stage; capture again without it. */
 export class StaleCaptureIndex extends Schema.TaggedError<StaleCaptureIndex>()(
   "StaleCaptureIndex",
-  {},
+  { lent: Schema.Boolean },
 ) {}
 
 /** Refs of one scope differ only in their last segment, the ordinal. */
@@ -152,61 +149,10 @@ export const make = (
     return { scope, cwd: input.cwd, directory };
   };
   type Location = ReturnType<typeof locate>;
+  let lastSaved: Location | undefined;
 
-  const lastModifiedFirst = (files: ReadonlyArray<string>) =>
-    Effect.forEach(files, (file) =>
-      fileSystem.stat(file).pipe(
-        Effect.map((info) => ({
-          file,
-          at: Option.match(info.mtime, { onNone: () => 0, onSome: (at) => at.getTime() }),
-        })),
-        Effect.orElseSucceed(() => ({ file, at: 0 })),
-      ),
-    ).pipe(Effect.map((entries) => entries.toSorted((left, right) => right.at - left.at)));
-
-  /**
-   * Links the folder's last saved index to `indexFile` and returns its meta. Any scope's will do,
-   * as they all hold the same files. It is found on disk, so a restart or another folder's capture
-   * does not lose it.
-   */
-  const linkLastSaved = Effect.fnUntraced(function* (input: {
-    readonly location: Location;
-    readonly fingerprint: string;
-    readonly excludePaths: ReadonlyArray<string>;
-    readonly indexFile: string;
-  }) {
-    const root = path.dirname(input.location.directory);
-    const files = (yield* fileSystem.readDirectory(root))
-      .filter((entry) => entry.endsWith(`-${hex(input.location.cwd)}`))
-      .map((entry) => path.join(root, entry, "meta.json"));
-    const saved: Array<{ meta: typeof Meta.Type; directory: string; complete: boolean }> = [];
-    for (const { file } of yield* lastModifiedFirst(files)) {
-      const meta = yield* fileSystem.readFileString(file).pipe(
-        Effect.flatMap(decodeMeta),
-        Effect.orElseSucceed(() => undefined),
-      );
-      if (meta?.cwd !== input.location.cwd || meta.fingerprint !== input.fingerprint) continue;
-      // Git would have to read everything in a folder that only this capture stages.
-      const complete =
-        meta.excludePaths?.every((entry) => input.excludePaths.includes(entry)) ??
-        meta.scope === input.location.scope;
-      saved.push({ meta, directory: path.dirname(file), complete });
-    }
-    for (const { meta, directory } of saved.toSorted(
-      (left, right) => Number(right.complete) - Number(left.complete),
-    )) {
-      const link = fileSystem.link(path.join(directory, `index.${meta.tree}`), input.indexFile);
-      // Fails when a save replaced it meanwhile, or half of it was lost.
-      if (yield* Effect.isSuccess(link)) return meta;
-    }
-    return undefined;
-  });
-
-  /**
-   * What decides the blob `git add` records for a file whose stat is unchanged, outside the files
-   * a capture stages: conversion config and attribute files above the folder or outside the tree.
-   */
-  const fingerprint = Effect.fn("GitVcsDriver.checkpoints.captureIndexFingerprint")(
+  /** The attribute files above the folder or outside the tree, existing or not. */
+  const outsideAttributeFiles = Effect.fn("GitVcsDriver.checkpoints.outsideAttributeFiles")(
     function* (input: {
       readonly cwd: string;
       readonly config: string;
@@ -240,21 +186,30 @@ export const make = (
       ) {
         if (end + 1 < input.prefix.length) parents.push(input.prefix.slice(0, end + 1));
       }
-      const sources = [
+      return [
         path.join(input.gitCommonDir, "info", "attributes"),
-        // Git reads relative paths after moving to the working-tree root.
-        globalAttributes === "" ? "" : path.resolve(input.topLevel, globalAttributes),
+        // Git reads relative paths after moving to the working-tree root, `..` in them as the disk
+        // resolves it.
+        globalAttributes === "" || path.isAbsolute(globalAttributes)
+          ? globalAttributes
+          : `${input.topLevel}/${globalAttributes}`,
         ...parents.map((parent) => path.join(input.topLevel, parent, ".gitattributes")),
       ];
-      const signatures = yield* Effect.forEach(sources, (file) =>
-        file === "" ? Effect.succeed("-") : statSignature(fileSystem, file),
-      );
-      return {
-        fingerprint: `${input.config}\0${signatures.join("\0")}`,
-        attributeFiles: sources.filter((_, index) => signatures[index] !== "-"),
-      };
     },
   );
+
+  /**
+   * What decides the blob `git add` records for a file whose stat is unchanged, outside the files
+   * a capture stages: conversion config and attribute files above the folder or outside the tree.
+   */
+  const fingerprint = Effect.fn("GitVcsDriver.checkpoints.captureIndexFingerprint")(function* (
+    input: Parameters<typeof outsideAttributeFiles>[0],
+  ) {
+    const signatures = yield* Effect.forEach(yield* outsideAttributeFiles(input), (file) =>
+      file === "" ? Effect.succeed("-") : statSignature(fileSystem, file),
+    );
+    return `${input.config}\0${signatures.join("\0")}`;
+  });
 
   /** Whether a capture stages a path, given from the working-tree root. Undefined to rebuild. */
   const stagedPaths = (input: {
@@ -280,13 +235,15 @@ export const make = (
   const noLongerStaged = Effect.fnUntraced(function* (
     topLevel: string,
     paths: ReadonlyArray<string>,
+    /** Also counts an ignored path the user staged, which is captured from their index. */
+    ignoreStaged = false,
   ) {
     // ./ avoids leading : pathspec magic; check-ignore rejects --literal-pathspecs.
     const stdin = paths.map((entryPath) => `./${entryPath}\0`).join("");
     const ignored = yield* execute({
       operation,
       cwd: topLevel,
-      args: ["check-ignore", "-z", "--stdin"],
+      args: ["check-ignore", ...(ignoreStaged ? ["--no-index"] : []), "-z", "--stdin"],
       stdin,
       allowNonZeroExit: true,
       maxOutputBytes: Buffer.byteLength(stdin),
@@ -341,13 +298,14 @@ export const make = (
     topLevel: string,
     paths: ReadonlyArray<string>,
     fingerprint: string,
-    head: string,
+    /** Undefined to count a folder spelled as HEAD does, but not as on disk, as well. */
+    head: string | undefined,
   ) {
     // The fingerprint starts with the capture's Git config.
     const ignoreCase = lastConfigValue(fingerprint, "core.ignorecase");
     const precompose = lastConfigValue(fingerprint, "core.precomposeunicode");
     const ignoresCase = ignoreCase !== undefined && gitBool(ignoreCase);
-    if (!ignoresCase && precompose === undefined) {
+    if (head !== undefined && !ignoresCase && precompose === undefined) {
       return new Set<string>();
     }
     // Git reads names from disk as NFC then, so only a change beyond normalization respells.
@@ -378,6 +336,7 @@ export const make = (
     const suspects = paths.filter((entryPath) =>
       entryPath.split("/").some((_name, index, names) => misspelled(names, index)),
     );
+    if (head === undefined) return new Set(suspects);
     const folders = new Set<string>();
     for (const entryPath of suspects) {
       const names = entryPath.split("/");
@@ -420,9 +379,9 @@ export const make = (
   });
 
   /**
-   * Links the folder's last saved index to `indexFile` and makes it hold what a rebuilt index
-   * would before `git add`: HEAD outside the staged pathspec and for changed gitlinks, and
-   * otherwise every captured path `git add -A` would still stage.
+   * Links the scope's index (or this folder's last saved one) to `indexFile` and makes it
+   * hold what a rebuilt index would before `git add`: HEAD outside the staged pathspec and for
+   * changed gitlinks, and otherwise every captured path `git add -A` would still stage.
    * Returns the saved tree and index checksum, or undefined to rebuild.
    */
   const claim = Effect.fn("GitVcsDriver.checkpoints.claimCaptureIndex")(
@@ -437,11 +396,29 @@ export const make = (
       readonly env: NodeJS.ProcessEnv;
       readonly indexConfig: ReadonlyArray<string>;
     }) {
+      const { location } = input;
+      const recent = lastSaved;
+      const source =
+        recent !== undefined &&
+        recent.cwd === location.cwd &&
+        recent.directory !== location.directory &&
+        path.dirname(recent.directory) === path.dirname(location.directory) &&
+        !(yield* fileSystem.exists(path.join(location.directory, "meta.json")))
+          ? recent
+          : location;
+      const metaFile = path.join(source.directory, "meta.json");
+      const meta = yield* decodeMeta(yield* fileSystem.readFileString(metaFile));
+      if (
+        meta.scope !== source.scope ||
+        meta.cwd !== location.cwd ||
+        meta.fingerprint !== input.fingerprint
+      ) {
+        return undefined;
+      }
       // The saved index stays until `save` replaces it, so a failed or killed capture costs the
       // next one nothing. Git replaces an index instead of writing into it, and a link keeps the
       // timestamp its racy-entry check depends on.
-      const meta = yield* linkLastSaved(input);
-      if (meta === undefined) return undefined;
+      yield* fileSystem.link(path.join(source.directory, `index.${meta.tree}`), input.indexFile);
       const staged = stagedPaths(input);
       if (staged === undefined) return undefined;
 
@@ -797,75 +774,6 @@ export const make = (
       outputMode: "truncate",
     }).pipe(Effect.map((result) => result.stdout.length > 0));
 
-  // A nested .gitattributes can change after Git reads its rules but before it stages
-  // the file itself. Include ignored rules too, since Git reads those without staging them.
-  const preparationAttributes = Effect.fn("GitVcsDriver.checkpoints.preparationAttributes")(
-    function* (
-      cwd: string,
-      env: NodeJS.ProcessEnv,
-      external: ReadonlyArray<string>,
-      ignoreCase: boolean,
-      timeoutMs: number,
-    ) {
-      // `--directory` names an ignored folder without walking it, unless it holds tracked files.
-      // Nothing in the folders it skips is staged, so their rules cannot matter.
-      const listings = yield* Effect.forEach(
-        [
-          ["--cached", "--others"],
-          ["--others", "--ignored", "--directory"],
-        ],
-        (selection) =>
-          execute({
-            operation,
-            cwd,
-            env,
-            args: [
-              "ls-files",
-              ...selection,
-              "--exclude-standard",
-              "-z",
-              "--",
-              // Git on a case-insensitive disk reads these under any capitalization.
-              ignoreCase ? ":(glob,icase)**/.gitattributes" : ":(glob)**/.gitattributes",
-            ],
-            timeoutMs,
-            maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
-            outputMode: "error",
-          }),
-      );
-      const files = new Set(external);
-      for (const { stdout } of listings) {
-        if (stdout.includes("\uFFFD")) return undefined;
-        for (const name of stdout.split("\0")) {
-          if (name !== "" && !name.endsWith("/")) files.add(path.join(cwd, name));
-        }
-      }
-      if (files.size === 0) return "";
-      const paths = [...files].sort();
-      for (const absolute of paths) {
-        if (
-          (yield* fileSystem.stat(absolute)).type !== "File" ||
-          (yield* Effect.isSuccess(fileSystem.readLink(absolute)))
-        )
-          return undefined;
-      }
-      // A same-size rewrite can preserve the timestamp. Compare Git's raw blob IDs
-      // without running clean filters or adding ignored attributes to the store.
-      const hashes = yield* execute({
-        operation,
-        cwd,
-        env,
-        args: ["hash-object", "--no-filters", "--stdin-paths"],
-        stdin: paths.map(quoteGitPatchPath).join("\n") + "\n",
-        timeoutMs,
-        maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
-        outputMode: "error",
-      });
-      return `${paths.join("\0")}\0${hashes.stdout}`;
-    },
-    Effect.orElseSucceed(() => undefined),
-  );
-
   /** Keeps a published capture's index, hard-linked before anything else rewrote it, for the next. */
   const save = Effect.fn("GitVcsDriver.checkpoints.saveCaptureIndex")(
     function* (input: {
@@ -873,7 +781,6 @@ export const make = (
       readonly indexFile: string;
       readonly tree: string;
       readonly fingerprint: string;
-      readonly excludePaths: ReadonlyArray<string>;
     }) {
       const { directory } = input.location;
       const root = path.dirname(directory);
@@ -888,7 +795,6 @@ export const make = (
           tree: input.tree,
           checksum: indexChecksum,
           fingerprint: input.fingerprint,
-          excludePaths: input.excludePaths,
         }),
       );
       // The same tree reuses the index's name. Its old meta must not vouch for entries hashed
@@ -903,15 +809,9 @@ export const make = (
       if (rulesChanged) yield* fileSystem.remove(metaFile);
       // Named by its tree, so a racing save can never pair one capture's index with another's meta.
       const indexName = `index.${input.tree}`;
-      const target = path.join(directory, indexName);
-      yield* Effect.gen(function* () {
-        yield* fileSystem.rename(input.indexFile, target);
-        yield* fileSystem
-          .rename(`${metaFile}.tmp`, metaFile)
-          .pipe(
-            Effect.onError(() => fileSystem.remove(target, { force: true }).pipe(Effect.ignore)),
-          );
-      }).pipe(Effect.uninterruptible);
+      yield* fileSystem.rename(input.indexFile, path.join(directory, indexName));
+      yield* fileSystem.rename(`${metaFile}.tmp`, metaFile);
+      lastSaved = input.location;
       yield* Effect.forEach(
         (yield* fileSystem.readDirectory(directory)).filter(
           (entry) => entry.startsWith("index.") && entry !== indexName,
@@ -921,25 +821,33 @@ export const make = (
       );
 
       const now = yield* Clock.currentTimeMillis;
-      const others = (yield* fileSystem.readDirectory(root))
-        .map((entry) => path.join(root, entry))
-        .filter((other) => other !== directory);
-      const stale = (yield* lastModifiedFirst(others)).filter(
-        (other, index) => index >= MAX_INDEXES - 1 || now - other.at > IDLE_MS,
+      const others = yield* Effect.forEach(
+        (yield* fileSystem.readDirectory(root)).filter(
+          (entry) => path.join(root, entry) !== directory,
+        ),
+        (entry) =>
+          fileSystem.stat(path.join(root, entry)).pipe(
+            Effect.map((info) => ({
+              entry,
+              at: Option.match(info.mtime, { onNone: () => 0, onSome: (at) => at.getTime() }),
+            })),
+            Effect.orElseSucceed(() => ({ entry, at: 0 })),
+          ),
       );
+      const stale = others
+        .toSorted((left, right) => right.at - left.at)
+        .filter((other, index) => index >= MAX_INDEXES - 1 || now - other.at > IDLE_MS);
       yield* Effect.forEach(
         stale,
-        ({ file }) => fileSystem.remove(file, { recursive: true, force: true }).pipe(Effect.ignore),
+        ({ entry }) =>
+          fileSystem
+            .remove(path.join(root, entry), { recursive: true, force: true })
+            .pipe(Effect.ignore),
         { discard: true },
       );
     },
     (effect, input) =>
       effect.pipe(
-        Effect.onError(() =>
-          fileSystem
-            .remove(path.join(input.location.directory, "meta.json.tmp"), { force: true })
-            .pipe(Effect.ignore),
-        ),
         Effect.ignore,
         Effect.ensuring(fileSystem.remove(input.indexFile, { force: true }).pipe(Effect.ignore)),
       ),
@@ -948,11 +856,14 @@ export const make = (
   return {
     locate,
     checksum,
+    outsideAttributeFiles,
     fingerprint,
+    stagedPaths,
+    noLongerStaged,
+    respelled,
     claim,
     unchanged,
     attributesChanged,
-    preparationAttributes,
     save,
   };
 };

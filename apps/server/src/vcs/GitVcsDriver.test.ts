@@ -26,6 +26,7 @@ import { gitCommandDuration, gitCommandsTotal } from "../observability/Metrics.t
 import * as ProcessLauncher from "../process/ProcessLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { indexEntryTimes, readIndexEntries } from "./gitIndexStat.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 import { runVcsDriverContractSuite } from "./testing/VcsDriverContractHarness.ts";
 
@@ -766,19 +767,10 @@ it.effect.each([
   },
   {
     name: "an untracked repository switched to an unborn branch",
-    reuses: true,
+    reuses: false,
     setup: makeNestedRepository,
     change: ({ git }: CaptureIndexChange) =>
       git(["-C", "nested", "symbolic-ref", "HEAD", "refs/heads/unborn"]),
-  },
-  {
-    name: "a repository without a commit appeared next to an edit",
-    reuses: true,
-    change: ({ git, write }: CaptureIndexChange) =>
-      git(["init", "--quiet", "empty"]).pipe(
-        Effect.andThen(write("empty/private.txt", "private\n")),
-        Effect.andThen(write("nested/small.txt", "edited\n")),
-      ),
   },
   {
     name: "an untracked file was edited under core.ignorestat",
@@ -947,19 +939,6 @@ it.effect.each([
           change: ({ write }: CaptureIndexChange) => write(":(magic)", "edited\n"),
         },
       ]),
-  // Root reads mode-000 files, so the permission failure only exists for other users.
-  ...(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0
-    ? []
-    : [
-        {
-          name: "a captured file became unreadable next to a repository without a commit",
-          reuses: false,
-          change: ({ fs, path, cwd, git }: CaptureIndexChange) =>
-            git(["init", "--quiet", "empty"]).pipe(
-              Effect.andThen(fs.chmod(path.join(cwd, "file.txt"), 0)),
-            ),
-        },
-      ]),
 ])(
   "checkpoint capture through a kept index stages what a rebuilt index would: $name",
   ({
@@ -1033,7 +1012,7 @@ it.effect.each([
       yield* change(context);
       const target = newScope ? CheckpointRef.make("refs/t3/other/0") : checkpointRef;
       yield* driver.checkpoints.captureCheckpoint({ cwd: captureCwd, checkpointRef: target });
-      yield* fs.remove(path.join(cwd, ".git", "t3-checkpoint-indexes"), { recursive: true });
+      // A fresh driver and scope have no kept index to reuse.
       const freshRef = CheckpointRef.make("refs/t3/fresh/0");
       yield* (yield* GitVcsDriver.makeVcsDriverShape()).checkpoints.captureCheckpoint({
         cwd: captureCwd,
@@ -1166,48 +1145,6 @@ it.effect("checkpoint capture skips untracked nested repositories without a comm
       yield* fileSystem.readFileString(path.join(cwd, nested, "private.txt")),
       "nested\n",
     );
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
-);
-
-it.effect("a slow folder with an empty nested repository gets a preparation too", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const cwd = yield* fs.makeTempDirectoryScoped();
-    const live = yield* VcsProcess.VcsProcess;
-    const recovering = yield* Deferred.make<void>();
-    let rebuilt = false;
-    const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
-      Effect.provideService(VcsProcess.VcsProcess, {
-        run: (input) => {
-          if (input.args.includes("read-tree")) rebuilt = true;
-          return input.args.includes("--ignore-errors") && (input.timeoutMs ?? 30_000) <= 30_000
-            ? Deferred.succeed(recovering, undefined).pipe(Effect.andThen(Effect.never))
-            : live.run(input);
-        },
-      }),
-    );
-    const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
-    yield* git(["init", "--quiet", "empty"]);
-    yield* fs.writeFileString(path.join(cwd, "media.bin"), "media\n");
-    let prepare: Effect.Effect<void, VcsError> | undefined;
-    const capture = driver.checkpoints.captureCheckpoint({
-      cwd,
-      checkpointRef,
-      onStagingTimeout: (job) => {
-        prepare = job;
-      },
-    });
-    const failed = yield* Effect.forkChild(Effect.flip(capture));
-    yield* Deferred.await(recovering);
-    yield* TestClock.adjust("5 seconds");
-    assert.strictEqual((yield* Fiber.join(failed))._tag, "VcsProcessTimeoutError");
-
-    yield* prepare!;
-    rebuilt = false;
-    yield* capture;
-    assert.isFalse(rebuilt);
-    assert.strictEqual((yield* git(["show", `${checkpointRef}:media.bin`])).stdout, "media\n");
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
@@ -2096,131 +2033,82 @@ it.effect("restores empty checkpoints without changing paths outside the workspa
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
-it.effect("a prepared index rechecks same-second edits after a large pack retry times out", () =>
+it.effect("a slow folder with an empty nested repository gets a preparation too", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const cwd = yield* fs.makeTempDirectoryScoped();
-    const { git, checkpointRef } = yield* makeCheckpointFixture(
-      yield* GitVcsDriver.makeVcsDriverShape(),
-      cwd,
-    );
-    yield* git(["config", "core.bigFileThreshold", "1k"]);
-    yield* git(["config", "core.trustctime", "false"]);
-    yield* git(["config", "core.checkStat", "minimal"]);
-    yield* fs.writeFileString(path.join(cwd, "media.bin"), "x".repeat(2048));
-    const file = path.join(cwd, "a.txt");
-    const live = yield* VcsProcess.VcsProcess;
-    let first = true;
-    let rebuilt = false;
-    let second = 0;
-    const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
-      Effect.provideService(HostProcess.Platform, "darwin"),
-      Effect.provideService(VcsProcess.VcsProcess, {
-        run: (input) => {
-          if (input.args.includes("read-tree")) rebuilt = true;
-          if (input.args.includes("add")) {
-            if (
-              input.args.findLast((arg) => arg.startsWith("core.fsyncMethod=")) ===
-              "core.fsyncMethod=batch"
-            ) {
-              input.classifyFailure?.(
-                "fatal: unable to rename temporary file to '/pack/pack-123.pack'",
-              );
-              return Effect.fail(
-                new VcsProcessExitError({
-                  operation: input.operation,
-                  command: "git",
-                  cwd,
-                  exitCode: 128,
-                  detail: "lost pack",
-                }),
-              );
-            }
-            if (first) {
-              first = false;
-              assert.isFalse(input.args.includes("--ignore-errors"));
-              return Effect.fail(
-                new VcsProcessTimeoutError({
-                  operation: input.operation,
-                  command: "git",
-                  cwd,
-                  timeoutMs: 30_000,
-                }),
-              );
-            }
-            if ((input.timeoutMs ?? 0) > 30_000) {
-              return Effect.gen(function* () {
-                const info = yield* fs.stat(input.env!.GIT_OBJECT_DIRECTORY!);
-                second = Math.floor(Option.getOrThrow(info.mtime).getTime() / 1000);
-                yield* fs.writeFileString(file, "first");
-                yield* fs.utimes(file, second, second);
-                const result = yield* live.run(input);
-                // Model a long add finishing in a later second without waiting for a clock tick.
-                yield* fs.utimes(input.env!.GIT_INDEX_FILE!, second + 2, second + 2);
-                yield* fs.writeFileString(file, "later");
-                yield* fs.utimes(file, second, second);
-                return result;
-              }).pipe(Effect.catchTags({ PlatformError: Effect.die }));
-            }
-          }
-          if (input.args.includes("write-tree") && second > 0) {
-            return live
-              .run(input)
-              .pipe(
-                Effect.tap(() =>
-                  fs.utimes(input.env!.GIT_INDEX_FILE!, second + 2, second + 2).pipe(Effect.orDie),
-                ),
-              );
-          }
-          return live.run(input);
-        },
-      }),
-    );
-    const jobs: Array<Effect.Effect<void, VcsError>> = [];
-    const failure = yield* Effect.flip(
-      driver.checkpoints.captureCheckpoint({
-        cwd,
-        checkpointRef,
-        onStagingTimeout: (job) => jobs.push(job),
-      }),
-    );
-    assert.strictEqual(failure._tag, "VcsProcessTimeoutError");
-    assert.lengthOf(jobs, 1);
-    yield* jobs[0]!;
-    second = 0;
-    assert.strictEqual((yield* git(["for-each-ref", "refs/t3"])).stdout, "");
-    rebuilt = false;
-    const target = CheckpointRef.make("refs/t3/other/0");
-    yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef: target });
-    assert.isFalse(rebuilt);
-    assert.strictEqual((yield* git(["show", `${target}:a.txt`])).stdout, "later");
-    yield* fs.remove(path.join(cwd, ".git", "t3-checkpoint-indexes"), { recursive: true });
-    const fresh = CheckpointRef.make("refs/t3/fresh/0");
-    yield* (yield* GitVcsDriver.makeVcsDriverShape()).checkpoints.captureCheckpoint({
-      cwd,
-      checkpointRef: fresh,
-    });
-    assert.strictEqual(
-      (yield* git(["rev-parse", `${target}^{tree}`])).stdout,
-      (yield* git(["rev-parse", `${fresh}^{tree}`])).stdout,
-    );
+    const folder = yield* makeSlowFolder(cwd);
+    const { git } = yield* makeCheckpointFixture(yield* folder.restart, cwd);
+    yield* git(["init", "--quiet", "empty"]);
+    yield* fs.writeFileString(path.join(cwd, "media.bin"), "media\n");
+    yield* fs.utimes(path.join(cwd, "media.bin"), OLD, OLD);
+    const recovering = yield* Deferred.make<void>();
+    const failed = yield* folder
+      .during(
+        (args, run) =>
+          args.includes("--ignore-errors")
+            ? Deferred.succeed(recovering, undefined).pipe(Effect.andThen(Effect.never))
+            : run,
+        Effect.flip(folder.capture("a")),
+      )
+      .pipe(Effect.forkChild);
+    yield* Deferred.await(recovering);
+    yield* TestClock.adjust("5 seconds");
+    assert.strictEqual((yield* Fiber.join(failed))._tag, "VcsProcessTimeoutError");
+
+    yield* folder.runJob;
+    for (const thread of ["b", "b"]) {
+      const checkpoint = yield* folder.capture(thread);
+      // One that fails and one that leaves the repository out, each spared the file.
+      assert.deepStrictEqual(
+        folder.state.spared.map((paths) => paths.includes("media.bin")),
+        [true, true],
+      );
+      assert.strictEqual((yield* git(["show", `${checkpoint}:media.bin`])).stdout, "media\n");
+    }
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
-it.effect("every thread of a folder reuses the files its last capture stored", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const sandbox = yield* fs.makeTempDirectoryScoped();
-    const cwd = path.join(sandbox, "slow");
-    const other = path.join(sandbox, "other");
-    const live = yield* VcsProcess.VcsProcess;
-    let stalled = false;
-    const start = GitVcsDriver.makeVcsDriverShape().pipe(
-      Effect.provideService(VcsProcess.VcsProcess, {
-        run: (input) =>
-          stalled && input.args.includes("add") && (input.timeoutMs ?? 30_000) <= 30_000
+const readSpared = Effect.fnUntraced(function* (cwd: string, indexFile: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const modified = (file: string) =>
+    fs.stat(file).pipe(
+      Effect.map(({ mtime }) => Math.floor(Option.getOrThrow(mtime).getTime() / 1000)),
+      Effect.orElseSucceed(() => undefined),
+    );
+  const indexTime = (yield* modified(indexFile))!;
+  // Git reads a file that is no older than its index.
+  return yield* Effect.filter(
+    (readIndexEntries(yield* fs.readFile(indexFile)) ?? []).filter(
+      (entry) => indexEntryTimes(entry).mtimeSeconds < indexTime,
+    ),
+    (entry) =>
+      modified(path.join(cwd, entry.path)).pipe(
+        Effect.map((time) => time === indexEntryTimes(entry).mtimeSeconds),
+      ),
+  ).pipe(Effect.map((entries) => entries.map((entry) => entry.path)));
+});
+
+/** A folder whose captures can time out, each leaving a background job that does not. */
+const makeSlowFolder = Effect.fn("makeSlowFolder")(function* (cwd: string) {
+  const services = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
+  const live = yield* VcsProcess.VcsProcess;
+  const plain: GitHook = (_args, run) => run;
+  const state = {
+    stalled: false,
+    hook: plain,
+    /** The files each `git add` could take from its index without reading them. */
+    spared: [] as Array<ReadonlyArray<string>>,
+  };
+  const start = GitVcsDriver.makeVcsDriverShape().pipe(
+    Effect.provideService(VcsProcess.VcsProcess, {
+      run: (input) => {
+        if (input.operation !== VcsProcess.CHECKPOINT_CAPTURE_OPERATION) return live.run(input);
+        const isAdd = input.args.includes("add") && input.cwd === cwd;
+        if (state.stalled) {
+          return isAdd && (input.timeoutMs ?? 30_000) <= 30_000
             ? Effect.fail(
                 new VcsProcessTimeoutError({
                   operation: input.operation,
@@ -2229,163 +2117,591 @@ it.effect("every thread of a folder reuses the files its last capture stored", (
                   timeoutMs: 30_000,
                 }),
               )
-            : live.run(input),
+            : live.run(input);
+        }
+        if (!isAdd) return state.hook(input.args, live.run(input));
+        return readSpared(cwd, input.env!.GIT_INDEX_FILE!).pipe(
+          Effect.orDie,
+          Effect.provide(services),
+          Effect.tap((spared) => Effect.sync(() => state.spared.push(spared))),
+          Effect.andThen(state.hook(input.args, live.run(input))),
+        );
+      },
+    }),
+  );
+  let driver = yield* start;
+  let job: Effect.Effect<void, VcsError> | undefined;
+  const capture = Effect.fnUntraced(function* (
+    thread: string,
+    options?: { readonly cwd?: string; readonly excludePaths?: ReadonlyArray<string> },
+  ) {
+    const checkpointRef = CheckpointRef.make(`refs/t3/checkpoints/${thread}/1`);
+    state.spared = [];
+    yield* driver.checkpoints.captureCheckpoint({
+      cwd,
+      checkpointRef,
+      ...options,
+      onStagingTimeout: (prepare) => {
+        job = prepare;
+      },
+    });
+    return checkpointRef;
+  });
+  return {
+    state,
+    capture,
+    during: Effect.fnUntraced(function* <A, E, R>(hook: GitHook, run: Effect.Effect<A, E, R>) {
+      state.hook = hook;
+      const result = yield* run;
+      state.hook = plain;
+      return result;
+    }),
+    restart: start.pipe(
+      Effect.tap((next) =>
+        Effect.sync(() => {
+          driver = next;
+        }),
+      ),
+    ),
+    runJob: Effect.suspend(() => job!),
+    timeOut: Effect.fnUntraced(function* (thread: string) {
+      state.stalled = true;
+      job = undefined;
+      assert.strictEqual((yield* Effect.flip(capture(thread)))._tag, "VcsProcessTimeoutError");
+      state.stalled = false;
+      yield* job!;
+    }),
+  };
+});
+
+type GitHook = (
+  args: ReadonlyArray<string>,
+  run: Effect.Effect<VcsProcess.VcsProcessOutput, VcsError>,
+) => Effect.Effect<VcsProcess.VcsProcessOutput, VcsError>;
+
+type SlowFolderStep = Effect.Effect<unknown, PlatformError.PlatformError | VcsError>;
+
+type SlowFolder = Omit<CaptureIndexChange, "gitWithIndex" | "checkpointRef">;
+
+/** Tracks a blob at a path, whatever is on disk there. */
+const trackBlob = ({ git, path, cwd, write }: SlowFolder, entryPath: string, contents: string) =>
+  Effect.gen(function* () {
+    yield* write(".git/blob", contents);
+    const blob = yield* git(["hash-object", "-w", "--no-filters", path.join(cwd, ".git/blob")]);
+    yield* git([
+      "update-index",
+      "--add",
+      "--cacheinfo",
+      `100644,${blob.stdout.trim()},${entryPath}`,
+    ]);
+  });
+
+const commitBlob = (folder: SlowFolder, entryPath: string, contents: string) =>
+  trackBlob(folder, entryPath, contents).pipe(
+    Effect.andThen(folder.git(["commit", "--quiet", "-m", "change"])),
+  );
+
+/** Runs `then` once Git has run a command of a capture. */
+const after =
+  (command: string, then: SlowFolderStep): GitHook =>
+  (args, run) =>
+    args.includes(command) ? run.pipe(Effect.tap(() => Effect.orDie(then))) : run;
+
+const crlf = "one\r\ntwo\r\n";
+/** When every file was last modified, as far as its modification time tells. */
+const OLD = 1_700_000_000;
+
+it.effect.each<{
+  readonly name: string;
+  /** Whether `git add` is spared a file that nothing happened to. */
+  readonly spares?: false;
+  /** How often the capture runs `git add`. */
+  readonly adds?: number;
+  readonly posix?: true;
+  /** Whether the thread saved an index of its own before the job. */
+  readonly kept?: true;
+  readonly excludePaths?: ReadonlyArray<string>;
+  readonly setup?: (folder: SlowFolder) => SlowFolderStep;
+  readonly duringJob?: (folder: SlowFolder) => GitHook;
+  readonly change?: (folder: SlowFolder) => SlowFolderStep;
+  readonly duringCapture?: (folder: SlowFolder) => GitHook;
+}>([
+  {
+    name: "files were added, edited, deleted and ignored",
+    setup: ({ write }) =>
+      Effect.all([write("a.txt", "a\n"), write("b.txt", "b\n"), write("c.txt", "c\n")]),
+    change: ({ fs, path, cwd, write }) =>
+      Effect.all([
+        write("a.txt", "edited\n"),
+        fs.remove(path.join(cwd, "b.txt")),
+        write(".gitignore", "c.txt\n"),
+        write("new.txt", "new\n"),
+      ]),
+  },
+  {
+    name: "a file was edited in place, under core.trustctime=false",
+    setup: ({ git, write }) =>
+      Effect.all([git(["config", "core.trustctime", "false"]), write("a.txt", "first")]),
+    change: ({ write }) => write("a.txt", "later"),
+  },
+  {
+    name: "a file was edited in place while the job ran",
+    setup: ({ write }) => write("a.txt", "first"),
+    duringJob: ({ write }) => after("add", write("a.txt", "later")),
+  },
+  {
+    name: "a file was deleted while the job ran",
+    setup: ({ write }) => write("gone.txt", "gone\n"),
+    duringJob: ({ fs, path, cwd }) => after("add", fs.remove(path.join(cwd, "gone.txt"))),
+  },
+  {
+    name: "a tracked file was edited in place in the second the user's index was written",
+    setup: ({ git, fs, path, cwd, write }) =>
+      Effect.gen(function* () {
+        yield* git(["config", "core.trustctime", "false"]);
+        yield* write("file.txt", "first");
+        yield* git(["commit", "--quiet", "-a", "-m", "first"]);
+        yield* fs.utimes(path.join(cwd, ".git/index"), OLD, OLD);
       }),
-    );
-    let driver = yield* start;
+    change: ({ write }) => write("file.txt", "later"),
+  },
+  {
+    name: "the user's index uses another version",
+    setup: ({ git }) => git(["update-index", "--index-version", "4"]),
+  },
+  {
+    name: "HEAD dropped a file it had stored by HEAD's line endings",
+    setup: (folder) =>
+      Effect.gen(function* () {
+        yield* folder.write("a.txt", crlf);
+        yield* commitBlob(folder, "a.txt", crlf);
+        yield* folder.write(".gitattributes", "* text=auto\n");
+      }),
+    change: ({ git }) =>
+      git(["rm", "--quiet", "--cached", "a.txt"]).pipe(
+        Effect.andThen(git(["commit", "--quiet", "-m", "drop"])),
+      ),
+  },
+  {
+    name: "HEAD now tracks a file with other line endings than it stored",
+    setup: ({ write }) =>
+      Effect.all([write("a.txt", crlf), write(".gitattributes", "*.txt text=auto\n")]),
+    change: (folder) => commitBlob(folder, "a.txt", crlf),
+  },
+  {
+    name: "HEAD moved away and back while the job read it",
+    setup: (folder) =>
+      Effect.gen(function* () {
+        yield* folder.write("a.txt", crlf);
+        yield* commitBlob(folder, "a.txt", crlf);
+        yield* folder.git(["branch", "away"]);
+        yield* folder.git(["reset", "--quiet", "--mixed", "HEAD~1"]);
+        yield* folder.git(["branch", "home"]);
+        yield* folder.write(".gitattributes", "*.txt text=auto\n");
+      }),
+    duringJob:
+      ({ git }) =>
+      (args, run) =>
+        args.includes("read-tree")
+          ? Effect.orDie(git(["reset", "--quiet", "--mixed", "away"])).pipe(
+              Effect.andThen(run),
+              Effect.tap(() => Effect.orDie(git(["reset", "--quiet", "--mixed", "home"]))),
+            )
+          : run,
+  },
+  {
+    name: "the user no longer stages an ignored file it took from their index",
+    setup: (folder) =>
+      Effect.gen(function* () {
+        yield* folder.git(["config", "core.filemode", "false"]);
+        yield* folder.write(".gitattributes", "*.txt text=auto\n");
+        yield* folder.write(".git/info/exclude", "a.txt\nrun.sh\n");
+        yield* folder.write("a.txt", crlf);
+        yield* trackBlob(folder, "a.txt", crlf);
+        yield* folder.write("run.sh", "run\n");
+        yield* trackBlob(folder, "run.sh", "run\n");
+        yield* folder.git(["update-index", "--chmod=+x", "run.sh"]);
+      }),
+    change: ({ git, write }) =>
+      Effect.all([git(["restore", "--staged", "a.txt", "run.sh"]), write(".git/info/exclude", "")]),
+  },
+  {
+    name: "the user now stages a file it stored, ignored since",
+    kept: true,
+    setup: ({ write }) =>
+      Effect.all([write("a.txt", crlf), write(".gitattributes", "*.txt text=auto\n")]),
+    change: (folder) =>
+      folder
+        .write(".git/info/exclude", "a.txt\n")
+        .pipe(Effect.andThen(trackBlob(folder, "a.txt", crlf))),
+  },
+  {
+    name: "the conversion config changed once the job had stored the files",
+    setup: ({ write }) => write("a.txt", crlf),
+    duringJob: ({ git }) => after("add", git(["config", "core.autocrlf", "true"])),
+  },
+  {
+    name: "the conversion config changed while the job checked what it stored",
+    spares: false,
+    setup: ({ write }) => write("a.txt", crlf),
+    duringJob: ({ git }) => after("hash-object", git(["config", "core.autocrlf", "true"])),
+  },
+  {
+    name: "the conversion config changed after the job",
+    spares: false,
+    setup: ({ write }) => write("a.txt", crlf),
+    change: ({ git }) => git(["config", "core.autocrlf", "true"]),
+  },
+  {
+    name: "an ignored attribute file changed after the job",
+    spares: false,
+    setup: ({ write }) =>
+      Effect.all([
+        write("nested/.gitignore", ".gitattributes\n"),
+        write("nested/.gitattributes", "*.txt -text\n"),
+        write("nested/a.txt", crlf),
+      ]),
+    change: ({ write }) => write("nested/.gitattributes", "*.txt  text\n"),
+  },
+  // Once such a link is staged, Git reads its text as rules.
+  ...["-text", "text"].map((rule) => ({
+    name: `an attribute file that links to "*.txt -text" links to "*.txt ${rule}"`,
+    posix: true as const,
+    ...(rule === "text" ? { spares: false as const } : {}),
+    setup: ({ fs, path, cwd, write }: SlowFolder) =>
+      Effect.all([
+        write("nested/a.txt", crlf),
+        fs.symlink("*.txt -text", path.join(cwd, "nested/.gitattributes")),
+      ]),
+    change: ({ fs, path, cwd }: SlowFolder) =>
+      fs
+        .remove(path.join(cwd, "nested/.gitattributes"))
+        .pipe(Effect.andThen(fs.symlink(`*.txt ${rule}`, path.join(cwd, "nested/.gitattributes")))),
+  })),
+  {
+    name: "HEAD changed an attribute file that is gone from disk",
+    spares: false,
+    setup: (folder) =>
+      Effect.all([
+        folder.write("nested/a.txt", crlf),
+        commitBlob(folder, "nested/.gitattributes", "*.txt -text\n"),
+      ]),
+    change: (folder) => commitBlob(folder, "nested/.gitattributes", "*.txt text\n"),
+  },
+  {
+    name: "an attribute file changed while a later capture staged",
+    spares: false,
+    adds: 2,
+    setup: ({ write }) => write("nested/a.txt", crlf),
+    duringCapture: ({ write }) => after("add", write(".git/info/attributes", "*.txt text\n")),
+  },
+  {
+    name: "the commit Git reads attributes from changed",
+    spares: false,
+    setup: (folder) =>
+      Effect.all([
+        folder.git(["config", "attr.tree", "HEAD"]),
+        folder.write("a.txt", crlf),
+        folder.write(".gitattributes", ""),
+        commitBlob(folder, ".gitattributes", "*.txt -text\n"),
+      ]),
+    change: (folder) => commitBlob(folder, ".gitattributes", "*.txt text\n"),
+  },
+  {
+    name: "a folder in the path to the user's attribute file appeared",
+    spares: false,
+    setup: ({ git, write }) =>
+      Effect.all([
+        git(["config", "core.attributesFile", ".git/none/../rules"]),
+        write(".git/rules", "*.txt text\n"),
+        write("a.txt", crlf),
+      ]),
+    change: ({ fs, path, cwd }) => fs.makeDirectory(path.join(cwd, ".git/none")),
+  },
+  // Git calls a file without a filter unspecified too.
+  ...["answer", "unspecified"].map((filter) => ({
+    name: `the clean filter "${filter}" changed its answer`,
+    ...(filter === "unspecified" ? { spares: false as const } : {}),
+    setup: ({ git, write }: SlowFolder) =>
+      Effect.all([
+        git(["config", `filter.${filter}.clean`, "cat >/dev/null && cat .git/answer"]),
+        write(".git/answer", "first\n"),
+        write(".git/info/attributes", `*.txt filter=${filter}\n`),
+        write("a.txt", "input\n"),
+      ]),
+    change: ({ write }: SlowFolder) => write(".git/answer", "later\n"),
+  })),
+  {
+    name: "HEAD now spells a folder differently",
+    setup: ({ git }) => git(["config", "core.ignorecase", "true"]),
+    change: (folder) =>
+      Effect.gen(function* () {
+        yield* folder.fs.makeDirectory(folder.path.join(folder.cwd, "Nested"), { recursive: true });
+        yield* folder.write("Nested/tracked.txt", "tracked\n");
+        yield* commitBlob(folder, "Nested/tracked.txt", "tracked\n");
+      }),
+  },
+  ...[true, false].map((ignoreCase) => ({
+    name: `a folder was renamed to another spelling, under core.ignorecase=${ignoreCase}`,
+    setup: (folder: SlowFolder) =>
+      Effect.all([
+        folder.git(["config", "core.ignorecase", `${ignoreCase}`]),
+        // Only macOS has it set.
+        Effect.ignore(folder.git(["config", "--unset", "core.precomposeunicode"])),
+        folder.write("nested/tracked.txt", "tracked\n"),
+        commitBlob(folder, "nested/tracked.txt", "tracked\n"),
+      ]),
+    change: ({ fs, path, cwd }: SlowFolder) =>
+      fs.rename(path.join(cwd, "nested"), path.join(cwd, "Nested")),
+  })),
+  {
+    name: "HEAD now tracks a file where the folder is",
+    change: (folder) => commitBlob(folder, "nested", "file\n"),
+  },
+  {
+    name: "HEAD now tracks a folder where a file is, and the capture leaves out what it holds",
+    excludePaths: ["swap/inner.txt"],
+    setup: ({ write }) => write("swap", "file\n"),
+    change: (folder) => commitBlob(folder, "swap/inner.txt", "inner\n"),
+  },
+  {
+    name: "a folder became a repository",
+    change: ({ git }) =>
+      Effect.gen(function* () {
+        yield* git(["init", "--quiet", "nested"]);
+        yield* git(["-C", "nested", "config", "user.name", "Test"]);
+        yield* git(["-C", "nested", "config", "user.email", "test@test.com"]);
+        yield* git(["-C", "nested", "commit", "--quiet", "--allow-empty", "-m", "nested"]);
+      }),
+  },
+  {
+    name: "a repository without a commit appeared",
+    adds: 2,
+    change: ({ git, write }) =>
+      git(["init", "--quiet", "empty"]).pipe(
+        Effect.andThen(write("empty/private.txt", "private\n")),
+      ),
+  },
+  {
+    name: "its objects were pruned",
+    spares: false,
+    change: ({ git }) => git(["prune", "--expire=now"]),
+  },
+  {
+    name: "a link became a file, under core.symlinks=false",
+    posix: true,
+    setup: ({ fs, path, cwd, git }) =>
+      Effect.all([
+        git(["config", "core.symlinks", "false"]),
+        fs.symlink("target", path.join(cwd, "link")),
+      ]),
+    change: ({ fs, path, cwd, write }) =>
+      fs.remove(path.join(cwd, "link")).pipe(Effect.andThen(write("link", "ordinary\n"))),
+  },
+  {
+    name: "a folder moved and left a link to it",
+    posix: true,
+    change: ({ fs, path, cwd }) =>
+      fs
+        .rename(path.join(cwd, "nested"), path.join(cwd, "moved"))
+        .pipe(Effect.andThen(fs.symlink("moved", path.join(cwd, "nested")))),
+  },
+  {
+    name: "a file became unreadable",
+    adds: 2,
+    posix: true,
+    change: ({ fs, path, cwd }) => fs.chmod(path.join(cwd, "nested/small.txt"), 0),
+  },
+])(
+  "a capture after a background job stores what a first one would: $name",
+  ({ spares = true, adds = 1, posix, kept, excludePaths = [], ...steps }) =>
+    Effect.gen(function* () {
+      // Root reads any file, whatever its mode.
+      if (posix && (HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0))
+        return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-slow-folder-" });
+      const folder = yield* makeSlowFolder(cwd);
+      const { git } = yield* makeCheckpointFixture(yield* folder.restart, cwd);
+      const write = (relativePath: string, contents: string) =>
+        fs
+          .writeFileString(path.join(cwd, relativePath), contents)
+          .pipe(Effect.andThen(fs.utimes(path.join(cwd, relativePath), OLD, OLD)));
+      const context: SlowFolder = { git, fs, path, cwd, write };
+      if (kept) yield* folder.capture("b");
+      yield* write("media.bin", "media\n");
+      yield* fs.makeDirectory(path.join(cwd, "nested"));
+      yield* write("nested/small.txt", "small\n");
+      if (steps.setup) yield* steps.setup(context);
+      const job = folder.timeOut("a");
+      yield* steps.duringJob ? folder.during(steps.duringJob(context), job) : job;
+      if (steps.change) yield* steps.change(context);
+
+      yield* folder.restart;
+      const later = folder.capture("b", { excludePaths });
+      const checkpoint = yield* steps.duringCapture
+        ? folder.during(steps.duringCapture(context), later)
+        : later;
+      assert.lengthOf(folder.state.spared, adds);
+      assert.strictEqual(folder.state.spared.at(-1)!.includes("media.bin"), spares);
+      yield* fs.remove(path.join(cwd, ".git/t3-checkpoint-indexes"), { recursive: true });
+      yield* fs.remove(path.join(cwd, ".git/t3-checkpoint-prepared-files"), {
+        recursive: true,
+        force: true,
+      });
+      yield* folder.restart;
+      const first = yield* folder.capture("c", { excludePaths });
+      assert.notInclude(folder.state.spared.at(-1)!, "media.bin");
+      assert.strictEqual(
+        (yield* git(["ls-tree", "-r", checkpoint])).stdout,
+        (yield* git(["ls-tree", "-r", first])).stdout,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("every thread of a folder that timed out is spared the files its job stored", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const sandbox = yield* fs.makeTempDirectoryScoped();
+    const cwd = path.join(sandbox, "slow");
+    const other = path.join(sandbox, "other");
     yield* fs.makeDirectory(cwd);
     yield* fs.makeDirectory(other);
-    const { git } = yield* makeCheckpointFixture(driver, cwd);
-    yield* makeCheckpointFixture(driver, other);
-    // Git runs the filter each time it reads a file to store it.
-    const reads = path.join(sandbox, "reads");
-    yield* fs.writeFileString(reads, "");
-    yield* git(["config", "filter.count.clean", `echo %f >> "${reads}" && cat`]);
-    yield* fs.writeFileString(path.join(cwd, ".git", "info", "attributes"), "*.bin filter=count\n");
-    const capture = (thread: string, folder = cwd, excludePaths: ReadonlyArray<string> = []) => {
-      const checkpointRef = CheckpointRef.make(`refs/t3/checkpoints/${thread}/1`);
-      return driver.checkpoints
-        .captureCheckpoint({
-          cwd: folder,
-          checkpointRef,
-          excludePaths,
-          onStagingTimeout: (job) => {
-            prepare = job;
-          },
-        })
-        .pipe(Effect.as(checkpointRef));
-    };
-    let prepare: Effect.Effect<void, VcsError> = Effect.void;
-    const addMediaAndTimeOut = Effect.fnUntraced(function* (name: string, thread: string) {
-      yield* fs.writeFileString(path.join(cwd, name), `${name}\n`);
-      // Older than the index, or Git reads the file again to be sure.
-      yield* fs.utimes(path.join(cwd, name), 946_684_800, 946_684_800);
-      stalled = true;
-      assert.strictEqual((yield* Effect.flip(capture(thread)))._tag, "VcsProcessTimeoutError");
-      yield* prepare;
-      stalled = false;
-      yield* fs.writeFileString(reads, "");
-      yield* capture("elsewhere", other);
+    const folder = yield* makeSlowFolder(cwd);
+    const { git } = yield* makeCheckpointFixture(yield* folder.restart, cwd);
+    yield* makeCheckpointFixture(yield* folder.restart, other);
+    const write = Effect.fnUntraced(function* (name: string, contents: string, modified = OLD) {
+      yield* fs.writeFileString(path.join(cwd, name), contents);
+      yield* fs.utimes(path.join(cwd, name), modified, modified);
+    });
+    const captureSpared = Effect.fnUntraced(function* (
+      thread: string,
+      files: Record<string, string>,
+    ) {
+      const checkpoint = yield* folder.capture(thread);
+      assert.includeMembers([...folder.state.spared.at(-1)!], Object.keys(files));
+      for (const [name, contents] of Object.entries(files)) {
+        assert.strictEqual((yield* git(["show", `${checkpoint}:${name}`])).stdout, contents);
+      }
     });
 
-    yield* addMediaAndTimeOut("first.bin", "a");
-    yield* capture("b");
-    driver = yield* start;
-    yield* capture("c");
-    assert.strictEqual(yield* fs.readFileString(reads), "");
+    const abandoned = path.join(cwd, ".git/t3-checkpoint-prepared-files/abandoned");
+    yield* fs.makeDirectory(path.dirname(abandoned));
+    yield* fs.writeFileString(abandoned, "");
+    yield* fs.utimes(abandoned, 1, 1);
+    yield* TestClock.adjust("15 days");
 
-    // A thread's own older index lacks what the folder stored since.
-    yield* addMediaAndTimeOut("second.bin", "d");
-    // This newer index holds neither.
-    yield* capture("e", cwd, ["first.bin", "second.bin"]);
-    const last = yield* capture("b");
-    assert.strictEqual(yield* fs.readFileString(reads), "");
-    for (const name of ["first.bin", "second.bin"]) {
-      assert.strictEqual((yield* git(["show", `${last}:${name}`])).stdout, `${name}\n`);
-    }
+    yield* write("first.bin", "first");
+    // Changed since the job began, so its next change could leave the same change time.
+    const lateFile = Effect.orDie(write("late.bin", "late"));
+    yield* folder.during(
+      (args, run) => (args.includes("add") ? lateFile.pipe(Effect.andThen(run)) : run),
+      folder.timeOut("a"),
+    );
+    assert.isFalse(yield* fs.exists(abandoned));
+    yield* folder.capture("elsewhere", { cwd: other });
+    yield* captureSpared("b", { "first.bin": "first" });
+    assert.notInclude(folder.state.spared.at(-1)!, "late.bin");
+    yield* folder.restart;
+    yield* captureSpared("c", { "first.bin": "first" });
+
+    // The thread's own index is older than what the folder stored since.
+    yield* write("first.bin", "edited", OLD + 1);
+    yield* write("second.bin", "second");
+    yield* folder.timeOut("d");
+    yield* captureSpared("b", { "first.bin": "edited", "second.bin": "second" });
+    const checkpoint = yield* folder.capture("e", { excludePaths: ["second.bin"] });
+    assert.notInclude((yield* git(["ls-tree", "--name-only", checkpoint])).stdout, "second.bin");
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
 it.effect.each([
-  {
-    ruleChanges: false,
-    rules: ".gitattributes",
-    title: "keeps its index when listing attribute files takes 54 seconds",
-  },
-  {
-    ruleChanges: true,
-    rules: ".gitattributes",
-    title: "drops its index when an ignored attribute file changes meanwhile",
-  },
-  {
-    ruleChanges: true,
-    rules: ".GITATTRIBUTES",
-    title: "drops its index when an oddly capitalized attribute file changes meanwhile",
-  },
-])("a preparation $title", ({ ruleChanges, rules }) =>
+  { left: "another thread's capture", job: false },
+  { left: "a background job", job: true },
+])("a restored CRLF file is stored as HEAD has it after $left saw it as LF", ({ job }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const cwd = yield* fs.makeTempDirectoryScoped();
-    const { git, checkpointRef } = yield* makeCheckpointFixture(
-      yield* GitVcsDriver.makeVcsDriverShape(),
-      cwd,
-    );
-    yield* fs.makeDirectory(path.join(cwd, "docs"));
-    yield* fs.makeDirectory(path.join(cwd, "node_modules", "pkg"), { recursive: true });
-    yield* fs.writeFileString(path.join(cwd, ".gitignore"), "node_modules/\n.gitattributes\n");
-    yield* fs.writeFileString(path.join(cwd, "node_modules", "pkg", ".gitattributes"), "* text\n");
-    yield* fs.writeFileString(path.join(cwd, "docs", rules), "*.txt -text\n");
-    // Git ignores another capitalization on a case-sensitive disk.
-    if (!(yield* fs.exists(path.join(cwd, "docs", ".gitattributes")))) return;
-    yield* fs.writeFileString(path.join(cwd, "docs", "a.txt"), "one\r\n");
-    const live = yield* VcsProcess.VcsProcess;
-    const listed: Array<string> = [];
-    let listing = false;
-    let first = true;
-    let rebuilt = false;
-    const timeout = (input: VcsProcess.VcsProcessInput) =>
-      Effect.fail(
-        new VcsProcessTimeoutError({
-          operation: input.operation,
-          command: "git",
-          cwd,
-          timeoutMs: input.timeoutMs ?? 30_000,
-        }),
+    const { git } = yield* makeCheckpointFixture(yield* GitVcsDriver.makeVcsDriverShape(), cwd);
+    const file = path.join(cwd, "crlf.txt");
+    yield* fs.writeFileString(file, crlf);
+    yield* git(["add", "crlf.txt"]);
+    yield* git(["commit", "-qm", "crlf"]);
+    // Git converts a file or not by the entry its index already holds.
+    yield* fs.writeFileString(path.join(cwd, ".gitattributes"), "* text=auto\n");
+    yield* git(["add", ".gitattributes"]);
+    yield* git(["commit", "-qm", "rules"]);
+    const folder = yield* makeSlowFolder(cwd);
+    yield* folder.capture("b");
+    yield* fs.writeFileString(file, "one\ntwo\nthree\n");
+    yield* job ? folder.timeOut("a") : folder.capture("a");
+    yield* fs.writeFileString(file, crlf);
+    for (const thread of ["b", "c"]) {
+      yield* folder.restart;
+      const checkpoint = yield* folder.capture(thread);
+      assert.strictEqual(
+        (yield* git(["diff", "--stat", "HEAD", checkpoint, "--", "crlf.txt"])).stdout,
+        "",
       );
+    }
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("a thread's checkpoint holds an edit made while another thread's was captured", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const { git } = yield* makeCheckpointFixture(yield* GitVcsDriver.makeVcsDriverShape(), cwd);
+    // Both edits share a change time too, without racing a clock tick.
+    yield* git(["config", "core.trustctime", "false"]);
+    const file = path.join(cwd, "a.txt");
+    const edit = (text: string) =>
+      fs.writeFileString(file, text).pipe(Effect.andThen(fs.utimes(file, OLD, OLD)), Effect.orDie);
+    const folder = yield* makeSlowFolder(cwd);
+    yield* folder.capture("b");
+    yield* edit("first");
+    yield* folder.during(after("add", edit("later")), folder.capture("a"));
+    const checkpoint = yield* folder.capture("b");
+    assert.strictEqual((yield* git(["show", `${checkpoint}:a.txt`])).stdout, "later");
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("staging that lost its pack is repeated with plain fsync", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const live = yield* VcsProcess.VcsProcess;
+    const methods: Array<string | undefined> = [];
     const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+      Effect.provideService(HostProcess.Platform, "darwin"),
       Effect.provideService(VcsProcess.VcsProcess, {
         run: (input) => {
-          if (input.args.includes("read-tree")) rebuilt = true;
-          if (input.args.some((arg) => arg.endsWith(")**/.gitattributes"))) {
-            if ((input.timeoutMs ?? 30_000) < 54_000) return timeout(input);
-            // Two at once would take two of the few slots interactive Git shares.
-            assert.isFalse(listing);
-            listing = true;
-            return live.run(input).pipe(
-              Effect.tap(({ stdout }) => Effect.sync(() => listed.push(stdout))),
-              Effect.ensuring(Effect.sync(() => (listing = false))),
-            );
-          }
-          if (input.args.includes("add") && first) {
-            first = false;
-            return timeout(input);
-          }
-          if (input.args.includes("add") && ruleChanges && (input.timeoutMs ?? 0) > 30_000) {
-            return live
-              .run(input)
-              .pipe(
-                Effect.tap(() =>
-                  fs
-                    .writeFileString(path.join(cwd, "docs", rules), "*.txt  text\n")
-                    .pipe(Effect.orDie),
-                ),
-              );
-          }
-          return live.run(input);
+          if (!input.args.includes("add") || !input.args.includes("-A")) return live.run(input);
+          methods.push(input.args.findLast((arg) => arg.startsWith("core.fsyncMethod=")));
+          if (methods.length > 1) return live.run(input);
+          input.classifyFailure?.("fatal: unable to rename temporary file to '/pack/pack-1.pack'");
+          return Effect.fail(
+            new VcsProcessExitError({
+              operation: input.operation,
+              command: "git",
+              cwd,
+              exitCode: 128,
+              detail: "lost pack",
+            }),
+          );
         },
       }),
     );
-    let job: Effect.Effect<void, VcsError> | undefined;
-    yield* Effect.flip(
-      driver.checkpoints.captureCheckpoint({
-        cwd,
-        checkpointRef,
-        onStagingTimeout: (prepare) => {
-          job = prepare;
-        },
-      }),
-    );
-    yield* job!;
-    assert.include(listed.join(""), `docs/${rules}`);
-    assert.notInclude(listed.join(""), "node_modules/pkg");
-    rebuilt = false;
+    const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
+    yield* fs.writeFileString(path.join(cwd, "media.bin"), "media\n");
     yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
-    assert.strictEqual(rebuilt, ruleChanges);
-    assert.strictEqual(
-      (yield* git(["show", `${checkpointRef}:docs/a.txt`])).stdout,
-      ruleChanges ? "one\n" : "one\r\n",
-    );
+    assert.deepStrictEqual(methods, ["core.fsyncMethod=batch", "core.fsyncMethod=fsync"]);
+    assert.strictEqual((yield* git(["show", `${checkpointRef}:media.bin`])).stdout, "media\n");
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 

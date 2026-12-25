@@ -54,7 +54,6 @@ import {
 } from "@t3tools/contracts/vcs";
 import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { quoteGitPatchPath, unquoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { parseGitfileTarget } from "../project/worktreeContainer.ts";
 import {
@@ -64,6 +63,7 @@ import {
 } from "./GitVcsDriverCore.ts";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
 import * as CheckpointCaptureIndex from "./checkpointCaptureIndex.ts";
+import * as CheckpointPreparedFiles from "./checkpointPreparedFiles.ts";
 import {
   IN_PROCESS_INDEX_DIFF_MAX_BYTES,
   IN_PROCESS_INDEX_MAX_BYTES,
@@ -1297,6 +1297,9 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   // Checkpoints must handle existing paths beyond Windows MAX_PATH, even when
   // core.longpaths is disabled in the user's Git configuration.
   const longPaths = hostPlatform === "win32" ? ["-c", "core.longpaths=true"] : [];
+  // Where the last capture needed recovery, as beside a repository without a commit. Starting the
+  // next one from a kept index would only make `git add` fail twice.
+  const recoveringFolders = new Set<string>();
   // Batch fsync can lose the pack when Git stages a loose object before a large file.
   const lostPackFolders = new Set<string>();
   // `> NUL` in a POSIX shell creates a real file on Windows that Git can neither open nor remove,
@@ -1378,10 +1381,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   };
 
   const captureIndexes = CheckpointCaptureIndex.make(execute, fileSystem, path);
-  // Preparation runs outside the workspace lock. A real save must supersede the
-  // outstanding job for that folder, even when both captures produced the same tree.
-  const indexSaves = yield* KeyedLock.make<string>();
-  const preparingFolders = new Set<string>();
+  const preparedFiles = CheckpointPreparedFiles.make(execute, fileSystem, path, captureIndexes);
 
   // Index files known to hold no assume-unchanged or skip-worktree entry, by the checksum Git
   // writes at the end of the index over its whole content, flags included. A stat can match a
@@ -1486,7 +1486,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         "config",
         "--null",
         "--get-regexp",
-        "^(core\\.(sparsecheckout|autocrlf|eol|filemode|symlinks|ignorecase|precomposeunicode|checkstat|trustctime|ignorestat|attributesfile|checkroundtripencoding)|filter\\..*)$",
+        "^(core\\.(sparsecheckout|autocrlf|eol|filemode|symlinks|ignorecase|precomposeunicode|checkstat|trustctime|ignorestat|attributesfile|checkroundtripencoding)|attr\\.tree|filter\\..*)$",
       ],
       allowNonZeroExit: true,
     });
@@ -1746,6 +1746,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
   type CaptureInput = VcsDriver.VcsCaptureCheckpointInput & {
     readonly rebuildIndex?: true;
+    readonly readEveryFile?: true;
     readonly prepareObjectsIn?: string;
   };
   // Annotated: the body captures submodules through `checkpoints`, which closes the inference loop.
@@ -1760,12 +1761,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     once: Effect.fn("GitVcsDriver.checkpoints.captureCheckpoint")(function* (input: CaptureInput) {
       const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
       const preparing = input.prepareObjectsIn !== undefined;
-      if (preparing) {
-        yield* Effect.acquireRelease(
-          Effect.sync(() => preparingFolders.add(input.cwd)),
-          () => Effect.sync(() => preparingFolders.delete(input.cwd)),
-        );
-      }
       // git add rejects a pathspec naming an ignored folder, and skips that folder anyway.
       const exclusionPathspecs = excludedPathspecs(
         input.excludePaths === undefined || input.excludePaths.length === 0
@@ -1941,17 +1936,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           });
           sparseCheckout = /--(?:\[no-\])?sparse\b/.test(`${help.stdout}${help.stderr}`);
         }
-        const fingerprint = (current: typeof config) =>
-          captureIndexes.fingerprint({
-            cwd: input.cwd,
-            config: `${current.exitCode}\0${current.stdout}`,
-            gitCommonDir,
-            topLevel: topLevel!,
-            prefix,
-            hostEnv,
-          });
+        const indexable =
+          head !== undefined && topLevel !== undefined && !sparseCheckout && !workspaceIgnored;
         const captureIndex =
-          head === undefined || topLevel === undefined || sparseCheckout || workspaceIgnored
+          preparing || !indexable
             ? undefined
             : {
                 location: captureIndexes.locate({
@@ -1959,16 +1947,25 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                   checkpointRef: input.checkpointRef,
                   cwd: input.cwd,
                 }),
-                excludePaths: input.excludePaths ?? [],
-                ...(yield* fingerprint(config)),
+                fingerprint: yield* captureIndexes.fingerprint({
+                  cwd: input.cwd,
+                  config: `${config.exitCode}\0${config.stdout}`,
+                  gitCommonDir,
+                  topLevel,
+                  prefix,
+                  hostEnv,
+                }),
               };
         const claimed =
-          preparing || captureIndex === undefined || input.rebuildIndex === true
+          captureIndex === undefined ||
+          input.rebuildIndex === true ||
+          recoveringFolders.delete(input.cwd)
             ? undefined
             : yield* captureIndexes.claim({
                 ...captureIndex,
                 topLevel: topLevel!,
                 prefix,
+                excludePaths: input.excludePaths ?? [],
                 head: head!,
                 indexFile: tempIndexPath,
                 env: commitEnv,
@@ -2381,6 +2378,28 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           }
         }
 
+        const preparedCapture = indexable
+          ? {
+              cwd: input.cwd,
+              gitCommonDir,
+              topLevel,
+              prefix,
+              excludePaths: input.excludePaths ?? [],
+              head,
+              indexFile: tempIndexPath,
+              env: commitEnv,
+              indexConfig,
+              hostEnv,
+              readConfig: readCaptureConfig(input.cwd).pipe(
+                Effect.map((current) => `${current.exitCode}\0${current.stdout}`),
+              ),
+            }
+          : undefined;
+        const lent =
+          preparing || preparedCapture === undefined || input.readEveryFile
+            ? undefined
+            : yield* preparedFiles.lend(preparedCapture);
+
         // Git writers have exited; bound publication by fanout directory.
         const publishObjects = fileSystem.readDirectory(privateObjects).pipe(
           Effect.flatMap((directories) =>
@@ -2563,24 +2582,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             ? `${lastMove.at} ${headMoves.filter((move) => move.at === lastMove.at).length}`
             : undefined;
 
-        const attributes = () =>
-          captureIndexes.preparationAttributes(
-            input.cwd,
-            commitEnv,
-            captureIndex!.attributeFiles,
-            ignoreCase,
-            CHECKPOINT_PREPARATION_TIMEOUT_MS,
-          );
-        const before =
-          preparing && captureIndex !== undefined
-            ? yield* Effect.gen(function* () {
-                const { mtime } = yield* fileSystem.stat(privateObjects);
-                if (Option.isNone(mtime)) return undefined;
-                return {
-                  at: Math.floor(mtime.value.getTime() / 1000) - 1,
-                  attributes: yield* attributes(),
-                };
-              }).pipe(Effect.orElseSucceed(() => undefined))
+        // Git for Windows records other stat data than Node reads, so nothing would match it.
+        const clock =
+          preparing && preparedCapture !== undefined && hostPlatform !== "win32"
+            ? yield* preparedFiles.startClock(input.cwd, privateObjects)
             : undefined;
         const recoveryTimeoutMs = preparing
           ? CHECKPOINT_PREPARATION_TIMEOUT_MS
@@ -2589,6 +2594,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           Effect.catchTags({
             VcsProcessExitError: Effect.fn("GitVcsDriver.checkpoints.recoverStaging")(
               function* (error: VcsProcessExitError) {
+                // Recovery keeps indexed versions of unreadable files, which must be HEAD's.
+                if (previousTree !== undefined) {
+                  return yield* new CheckpointCaptureIndex.StaleCaptureIndex({ lent: false });
+                }
                 // Git cannot stage uncommitted embedded repos; scan for them only after staging fails.
                 const untracked = yield* execute({
                   operation,
@@ -2632,10 +2641,8 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                     exclusions.push(`:(exclude,literal)${entry}`);
                   }
                 }
-                // Skipping an unreadable file keeps its indexed version, which must be HEAD's.
-                if (previousTree === undefined) return yield* stageFiles(exclusions, true);
-                if (exclusions.length === 0) return yield* error;
-                return yield* stageFiles(exclusions);
+                yield* stageFiles(exclusions, true);
+                if (!preparing) recoveringFolders.add(input.cwd);
               },
               Effect.timeoutOrElse({
                 duration: recoveryTimeoutMs,
@@ -2651,10 +2658,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                     ),
                   ),
               }),
-              // A rebuilt index may still stage what a kept one could not.
-              Effect.mapError((cause) =>
-                previousTree === undefined ? cause : new CheckpointCaptureIndex.StaleCaptureIndex(),
-              ),
             ),
           }),
         );
@@ -2669,6 +2672,16 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         )
           lostPackFolders.delete(input.cwd);
 
+        // Files can change while preparing. Only a new capture at a turn boundary may
+        // write a tree, a kept index or a ref. LFS runs its own filter again on that capture.
+        if (preparing) {
+          yield* publishObjects;
+          if (preparedCapture !== undefined && clock !== undefined) {
+            yield* preparedFiles.save(preparedCapture, clock, CHECKPOINT_PREPARATION_TIMEOUT_MS);
+          }
+          return null;
+        }
+
         // A claim can repair entries and add always rescans the workspace. Only the exact
         // index that wrote the saved tree can still use it, including after those repairs.
         const treeOid =
@@ -2679,7 +2692,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                 cwd: input.cwd,
                 args: [...indexConfig, ...durableWrite, "write-tree"],
                 env: commitEnv,
-                ...(preparing ? { timeoutMs: CHECKPOINT_PREPARATION_TIMEOUT_MS } : {}),
               })).stdout.trim();
         if (treeOid.length === 0) {
           return yield* new VcsProcessExitError({
@@ -2690,35 +2702,8 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             detail: "git write-tree returned an empty tree oid.",
           });
         }
-        const saveIndex = (indexFile: string) =>
-          indexSaves.withLock(
-            input.cwd,
-            Effect.suspend(() => {
-              if (!captureIndex || (preparing && !preparingFolders.has(input.cwd)))
-                return Effect.void;
-              preparingFolders.delete(input.cwd);
-              return captureIndexes.save({ ...captureIndex, indexFile, tree: treeOid });
-            }),
-          );
-        if (preparing) {
-          yield* publishLfsObjects;
-          yield* publishObjects;
-          if (
-            !captureIndex ||
-            !before ||
-            before.at <= 0 ||
-            before.attributes === undefined ||
-            before.attributes !== (yield* attributes()) ||
-            captureIndex.fingerprint !==
-              (yield* fingerprint(yield* readCaptureConfig(input.cwd))).fingerprint
-          )
-            return null;
-          // write-tree can advance the index time. Git may compare only whole seconds, so
-          // make it recheck even same-size edits made while this background add was running.
-          if (yield* Effect.isSuccess(fileSystem.utimes(tempIndexPath, before.at, before.at))) {
-            yield* saveIndex(tempIndexPath);
-          }
-          return null;
+        if (lent !== undefined && !(yield* lent.rulesHold)) {
+          return yield* new CheckpointCaptureIndex.StaleCaptureIndex({ lent: true });
         }
         // Git converts a file whose stat is unchanged by the rules it was first hashed under.
         if (
@@ -2731,7 +2716,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             env: commitEnv,
           }))
         ) {
-          return yield* new CheckpointCaptureIndex.StaleCaptureIndex();
+          return yield* new CheckpointCaptureIndex.StaleCaptureIndex({ lent: false });
         }
         // Hard-linked now: the branch-switch start below rewrites the scratch index.
         const keptIndex =
@@ -2934,7 +2919,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           cwd: input.cwd,
           args: [...durableWrite, "update-ref", input.checkpointRef, commitOid],
         });
-        if (keptIndex) yield* saveIndex(keptIndexPath);
+        if (captureIndex !== undefined && keptIndex) {
+          yield* captureIndexes.save({
+            ...captureIndex,
+            indexFile: keptIndexPath,
+            tree: treeOid,
+          });
+        }
         if (previous === null) return null;
         // A turn start is committed at the previous checkpoint's time, after `landedOn`.
         return {
@@ -3000,7 +2991,12 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     captureCheckpoint: (input) =>
       capture.once(input).pipe(
         Effect.catchTags({
-          StaleCaptureIndex: () => capture.once({ ...input, rebuildIndex: true }),
+          StaleCaptureIndex: (stale) =>
+            stale.lent ? Effect.fail(stale) : capture.once({ ...input, rebuildIndex: true }),
+        }),
+        Effect.catchTags({
+          StaleCaptureIndex: () =>
+            capture.once({ ...input, rebuildIndex: true, readEveryFile: true }),
         }),
         // Without a kept index nothing can be stale.
         Effect.catchTags({ StaleCaptureIndex: (error) => Effect.die(error) }),
@@ -3142,14 +3138,14 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         }),
         fingerprint: Effect.gen(function* () {
           const config = yield* readCaptureConfig(input.cwd);
-          return (yield* captureIndexes.fingerprint({
+          return yield* captureIndexes.fingerprint({
             cwd: input.cwd,
             config: `${config.exitCode}\0${config.stdout}`,
             gitCommonDir,
             topLevel,
             prefix,
             hostEnv: yield* HostProcess.Environment,
-          })).fingerprint;
+          });
         }),
         topLevel,
         prefix,
