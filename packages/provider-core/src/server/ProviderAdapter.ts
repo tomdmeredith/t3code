@@ -1121,6 +1121,8 @@ export interface ProviderAdapterSessionRuntime {
 
 export interface ViewedIdlePolicy {
   readonly timeoutMs: number;
+  /** Keeps the most recently used sessions of top-level threads this long, viewed or not. */
+  readonly recentTimeoutMs?: number;
   /** Completes when keeping this session warm would reuse stale state. */
   readonly invalidated: Effect.Effect<void>;
 }
