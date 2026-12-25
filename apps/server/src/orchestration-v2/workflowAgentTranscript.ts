@@ -1,5 +1,6 @@
-// oxlint-disable effecttsgo/node-builtin-import -- joins the transcript path for workflowFileRead, which takes native paths
+// oxlint-disable effecttsgo/node-builtin-import -- workflowFileRead takes native paths, and its cursors hold native lstat identities
 /** Workflow members appear only in transcripts, not provider events. */
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import { OrchestrationWorkflowFileError } from "@t3tools/contracts/orchestrationV2";
@@ -88,3 +89,22 @@ export const readWorkflowAgentTranscript = Effect.fn("orchestration.readWorkflow
     truncated: file.truncated,
   };
 });
+
+/** Whether `readWorkflowAgentTranscript` could find anything past `cursor`, for one lstat.
+ * It opens nothing, so containment is still checked by the read. A missing file has nothing to read. */
+export const workflowAgentTranscriptChanged = (input: {
+  readonly transcriptDir: string;
+  readonly agentId: string;
+  readonly cursor: WorkflowAgentTranscriptCursor;
+}) =>
+  AGENT_ID_PATTERN.test(input.agentId)
+    ? Effect.promise(() =>
+        NodeFSP.lstat(NodePath.join(input.transcriptDir, `agent-${input.agentId}.jsonl`)).then(
+          (stat) =>
+            stat.dev !== input.cursor.identity?.dev ||
+            stat.ino !== input.cursor.identity.ino ||
+            stat.size !== input.cursor.offset,
+          () => false,
+        ),
+      )
+    : Effect.succeed(false);
