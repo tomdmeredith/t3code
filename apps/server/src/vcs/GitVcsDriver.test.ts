@@ -2126,6 +2126,15 @@ it.effect("a prepared index rechecks same-second edits after a large pack retry 
     yield* jobs[0]!;
     second = 0;
     assert.strictEqual((yield* git(["for-each-ref", "refs/t3"])).stdout, "");
+    // Compressing large media is what kept recovery from finishing, so it is stored whole.
+    const media = (yield* git(["hash-object", "media.bin"])).stdout.trim();
+    const stored = yield* git([
+      "cat-file",
+      "--batch-all-objects",
+      "--batch-check=%(objectname) %(objectsize:disk)",
+    ]);
+    const storedBytes = stored.stdout.split("\n").find((line) => line.startsWith(media));
+    assert.isAbove(Number(storedBytes?.split(" ")[1]), 2048);
     rebuilt = false;
     const target = CheckpointRef.make("refs/t3/other/0");
     yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef: target });
@@ -2144,9 +2153,22 @@ it.effect("a prepared index rechecks same-second edits after a large pack retry 
 );
 
 it.effect.each([
-  { ruleChanges: false, title: "keeps its index when listing attribute files takes 54 seconds" },
-  { ruleChanges: true, title: "drops its index when an ignored attribute file changes meanwhile" },
-])("a preparation $title", ({ ruleChanges }) =>
+  {
+    ruleChanges: false,
+    rules: ".gitattributes",
+    title: "keeps its index when listing attribute files takes 54 seconds",
+  },
+  {
+    ruleChanges: true,
+    rules: ".gitattributes",
+    title: "drops its index when an ignored attribute file changes meanwhile",
+  },
+  {
+    ruleChanges: true,
+    rules: ".GITATTRIBUTES",
+    title: "drops its index when an oddly capitalized attribute file changes meanwhile",
+  },
+])("a preparation $title", ({ ruleChanges, rules }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -2159,7 +2181,9 @@ it.effect.each([
     yield* fs.makeDirectory(path.join(cwd, "node_modules", "pkg"), { recursive: true });
     yield* fs.writeFileString(path.join(cwd, ".gitignore"), "node_modules/\n.gitattributes\n");
     yield* fs.writeFileString(path.join(cwd, "node_modules", "pkg", ".gitattributes"), "* text\n");
-    yield* fs.writeFileString(path.join(cwd, "docs", ".gitattributes"), "*.txt -text\n");
+    yield* fs.writeFileString(path.join(cwd, "docs", rules), "*.txt -text\n");
+    // Git ignores another capitalization on a case-sensitive disk.
+    if (!(yield* fs.exists(path.join(cwd, "docs", ".gitattributes")))) return;
     yield* fs.writeFileString(path.join(cwd, "docs", "a.txt"), "one\r\n");
     const live = yield* VcsProcess.VcsProcess;
     const listed: Array<string> = [];
@@ -2178,7 +2202,7 @@ it.effect.each([
       Effect.provideService(VcsProcess.VcsProcess, {
         run: (input) => {
           if (input.args.includes("read-tree")) rebuilt = true;
-          if (input.args.includes(":(glob)**/.gitattributes")) {
+          if (input.args.includes(":(glob,icase)**/.gitattributes")) {
             if ((input.timeoutMs ?? 30_000) < 54_000) return timeout(input);
             return live
               .run(input)
@@ -2194,7 +2218,7 @@ it.effect.each([
               .pipe(
                 Effect.tap(() =>
                   fs
-                    .writeFileString(path.join(cwd, "docs", ".gitattributes"), "*.txt  text\n")
+                    .writeFileString(path.join(cwd, "docs", rules), "*.txt  text\n")
                     .pipe(Effect.orDie),
                 ),
               );
@@ -2214,7 +2238,7 @@ it.effect.each([
       }),
     );
     yield* job!;
-    assert.include(listed.join(""), "docs/.gitattributes");
+    assert.include(listed.join(""), `docs/${rules}`);
     assert.notInclude(listed.join(""), "node_modules/pkg");
     rebuilt = false;
     yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });

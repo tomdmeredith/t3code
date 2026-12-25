@@ -2405,6 +2405,9 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               // safecrlf=true refuses LF files under CRLF conversion; capture them as Git's default does.
               "-c",
               "core.safecrlf=false",
+              // Git streams files over core.bigFileThreshold into a pack. They are nearly always media,
+              // where compressing takes minutes and saves nothing, so recovery stores them as they are.
+              ...(preparing ? ["-c", "pack.compression=0"] : []),
               "add",
               // Unreadable files keep their indexed version and unreadable new files are left out.
               ...(ignoreErrors ? ["--ignore-errors"] : []),

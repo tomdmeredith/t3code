@@ -792,13 +792,13 @@ export const make = (
               "--exclude-standard",
               "-z",
               "--",
-              ":(glob)**/.gitattributes",
+              // Git on a case-insensitive disk reads these under any capitalization.
+              ":(glob,icase)**/.gitattributes",
             ],
             timeoutMs,
             maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
             outputMode: "error",
           }),
-        { concurrency: "unbounded" },
       );
       const files = new Set(external);
       for (const { stdout } of listings) {
