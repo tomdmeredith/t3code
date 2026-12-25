@@ -4324,6 +4324,56 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("sends a plain message before it rereads the installed skills", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const homePath = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-skill-reads-" });
+      const install = Effect.fnUntraced(function* (name: string) {
+        const dir = path.join(homePath, "skills", name);
+        yield* fs.makeDirectory(dir, { recursive: true });
+        yield* fs.writeFileString(path.join(dir, "SKILL.md"), `---\nname: ${name}\n---\nDo it.\n`);
+      });
+      yield* install("review");
+      const reread = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let held = false;
+      const h = yield* makeClaudeHarness({
+        settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath },
+        runtimePolicy: { cwd: homePath },
+        fileSystem: {
+          ...fs,
+          readFileString: (file, encoding) =>
+            held && file.endsWith("SKILL.md")
+              ? Deferred.succeed(reread, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.andThen(fs.readFileString(file, encoding)),
+                )
+              : fs.readFileString(file, encoding),
+        },
+      });
+      const needsOwnTurn = (text: string) =>
+        h.adapter.needsOwnTurn!({ text, providerThreadId: h.providerThread.id });
+
+      yield* h.startTurn("Start the long task.");
+      assert.isTrue(yield* needsOwnTurn("then $review the diff"));
+      yield* h.finishTurn();
+      assert.isFalse(yield* needsOwnTurn("then $review the diff"));
+
+      yield* install("ship");
+      held = true;
+      const turn = yield* h.startTurn("Now the next one.");
+      assert.lengthOf(h.claude.offers(), 2);
+      assert.isTrue(yield* needsOwnTurn("then $review the diff"));
+      yield* Deferred.await(reread);
+      yield* Deferred.succeed(release, undefined);
+      // The steer runs the whole scan the reread is finishing, so the reread ends before it declines.
+      const declined = yield* Effect.flip(h.steerTurn(turn, "then $ship it"));
+      assert.equal(declined._tag, "ProviderAdapterSteerDeclinedError");
+      assert.isTrue(yield* needsOwnTurn("then $ship it"));
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("sends a leading path as literal text without disabling slash commands", () =>
     Effect.gen(function* () {
       const h = yield* makeClaudeHarness({ modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION });
