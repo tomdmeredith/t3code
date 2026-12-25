@@ -51,6 +51,14 @@ export const readOnly = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect
     restore(Effect.provideService(effect, ReadOnly, restore)),
   );
 
+const ReplaceInterruptedReaders = Context.Reference<boolean>(
+  "@t3tools/shared/nodeSqliteClient/ReplaceInterruptedReaders",
+  { defaultValue: () => false },
+);
+
+/** Stops the worker of an interrupted read. The next read starts a new one instead of waiting for one that may never answer. */
+export const replaceInterruptedReaders = Effect.provideService(ReplaceInterruptedReaders, true);
+
 interface Acquired {
   readonly connection: "writer" | "reader";
   readonly lockWaitMs: number;
@@ -606,6 +614,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
           if (options.role === "writer") return;
           return Effect.sync(() => {
             Atomics.store(received, 1, 1);
+            if (Context.get(fiber.context, ReplaceInterruptedReaders)) retire(worker);
           });
         });
         // A posted write runs to the end, as it did on the event loop; the caller and its lock

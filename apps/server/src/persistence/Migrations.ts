@@ -1,6 +1,7 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Migrator from "effect/sql/Migrator";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
@@ -590,6 +591,83 @@ const migrationPrefetch = Effect.fn("migrationPrefetch")(
   Effect.catch(() => Effect.undefined),
 );
 
+// Tables that each later step reads in full. Add a step here when it scans or rewrites a whole
+// table, except turn items and events, which are too large to hold in memory.
+const MIGRATION_TABLE_SCANS: ReadonlyMap<number, ReadonlyArray<string>> = new Map([
+  [165, ["provider_turns"]],
+  [166, ["context_transfers"]],
+  [167, ["subagents"]],
+  [168, ["runs"]],
+  [169, ["run_attempts", "provider_turns", "checkpoints"]],
+  [171, ["threads"]],
+  [172, ["threads"]],
+  [173, ["subagents"]],
+  [174, ["threads"]],
+  [175, ["runs"]],
+  [176, ["threads"]],
+  [179, ["context_handoffs"]],
+  [181, ["messages"]],
+]);
+const READ_AHEAD_MIN_DATABASE_BYTES = 128 * 1024 * 1024;
+const READ_AHEAD_RANGES = 64;
+// For the whole upgrade. A healthy one of 39 GB needs a few seconds; a reader that never answers
+// must not keep the app from opening.
+const READ_AHEAD_LIMIT = Duration.seconds(30);
+
+const databaseBytes = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const [db] = yield* sql<{ bytes: number }>`
+    SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size
+  `;
+  return db?.bytes ?? 0;
+});
+
+// A scan waits for the disk once per 4 KB page. The client's idle reader workers fetch the same
+// pages side by side first, so the step finds them in the file cache. Returns whether that worked.
+const readTablesAhead = Effect.fn("Migrations.readTablesAhead")(
+  function* (tables: ReadonlyArray<string>) {
+    const sql = yield* SqlClient.SqlClient;
+    const linux = (yield* HostProcess.Platform) === "linux";
+    let budget = linux
+      ? migrationPrefetchBytes((yield* HostProcess.AvailableMemoryBytes)())
+      : (yield* HostProcess.TotalMemoryBytes)() / 2;
+    for (const table of tables) {
+      const name = sql(`orchestration_v2_projection_${table}`);
+      const [span] = yield* sql<{ first: number | null; last: number | null; pageBytes: number }>`
+        SELECT (SELECT MIN(rowid) FROM ${name}) AS first, (SELECT MAX(rowid) FROM ${name}) AS last,
+          page_size AS pageBytes
+        FROM pragma_page_size
+      `;
+      if (!span || span.first === null || span.last === null) continue;
+      const { first, last, pageBytes } = span;
+      const size = Math.ceil((last - first + 1) / READ_AHEAD_RANGES);
+      const starts = Array.from({ length: READ_AHEAD_RANGES }, (_, index) => first + index * size);
+      yield* Effect.forEach(
+        starts.filter((start) => start <= last),
+        Effect.fnUntraced(function* (start) {
+          if (budget <= 0) return;
+          // The cast makes SQLite load the whole payload, including its overflow pages.
+          const [read] = yield* sql<{ rows: number; bytes: number }>`
+            SELECT COUNT(*) AS rows,
+              COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS bytes
+            FROM ${name} NOT INDEXED
+            WHERE rowid BETWEEN ${start} AND ${start + size - 1}
+          `;
+          if (read) budget -= read.rows * pageBytes + read.bytes;
+        }),
+        // One per reader worker.
+        { concurrency: 4, discard: true },
+      );
+    }
+  },
+  (effect) =>
+    NodeSqliteClient.readOnly(effect).pipe(
+      NodeSqliteClient.replaceInterruptedReaders,
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    ),
+);
+
 const makeMigrationLoader = (throughId?: number): Migrator.Loader<never> =>
   Effect.succeed(
     migrationEntries
@@ -692,10 +770,13 @@ const run = Migrator.make({});
 
 export interface RunMigrationsOptions {
   readonly toMigrationInclusive?: number | undefined;
+  /** Read each scanned table ahead of its step. Only helps a client with reader workers. */
+  readonly readAhead?: boolean | undefined;
 }
 
 export const runMigrations = Effect.fn("runMigrations")(function* ({
   toMigrationInclusive,
+  readAhead = false,
 }: RunMigrationsOptions = {}) {
   const progress = yield* Effect.serviceOption(DatabaseMigrationProgress.DatabaseMigrationProgress);
   const { latest: latestRecordedId, preview } = yield* checkMigrations(toMigrationInclusive);
@@ -716,6 +797,12 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
       latestRecordedId > 0 && pending.some(([id]) => id === 139 || id === 149 || id === 153)
         ? yield* migrationPrefetch()
         : undefined;
+    const tablesToRead = new Set(
+      readAhead && latestRecordedId > 0 && (yield* databaseBytes) >= READ_AHEAD_MIN_DATABASE_BYTES
+        ? pending.flatMap(([id]) => MIGRATION_TABLE_SCANS.get(id) ?? [])
+        : [],
+    );
+    let readAheadLeft = READ_AHEAD_LIMIT;
     for (const [index, [id, name]] of pending.entries()) {
       const step = {
         current: index + 1,
@@ -734,6 +821,21 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
         );
       }
       if (index === 0 && prefetch) yield* prefetch;
+      // Each table once, right before its first scan, so the pages are still cached when it runs.
+      const tables = (MIGRATION_TABLE_SCANS.get(id) ?? []).filter((table) =>
+        tablesToRead.delete(table),
+      );
+      if (tables.length > 0) {
+        const [spent, worked] = yield* readTablesAhead(tables).pipe(
+          Effect.timeoutOrElse({
+            duration: readAheadLeft,
+            orElse: () => Effect.succeed(false),
+          }),
+          Effect.timed,
+        );
+        readAheadLeft = Duration.subtract(readAheadLeft, spent);
+        if (!worked) tablesToRead.clear();
+      }
       executedMigrations.push(...(yield* run({ loader: makeMigrationLoader(id) })));
     }
   }).pipe(

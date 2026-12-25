@@ -1,7 +1,13 @@
-import { assert, describe, it } from "@effect/vitest";
+import * as NodeWorkerThreads from "node:worker_threads";
+
+import { assert, describe, it, vi } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
+import * as TestClock from "effect/testing/TestClock";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -9,7 +15,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Ref from "effect/Ref";
 import * as Logger from "effect/Logger";
 import * as Console from "effect/Console";
+import * as Statement from "effect/sql/Statement";
+import type * as Tracer from "effect/Tracer";
 import * as NodeUtil from "node:util";
+import * as SqlitePersistence from "./Sqlite.ts";
 import type { DatabaseMigrationProgress as Progress } from "@t3tools/contracts/server";
 import {
   databaseMigrationProgress,
@@ -258,6 +267,145 @@ describe("runMigrations", () => {
       `;
       assert.deepStrictEqual(JSON.parse(event!.payload_json), JSON.parse(row!.payload_json));
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+});
+
+// Upgrades a database from 164 the way the server opens it. Returns the tables whose rowid range a
+// reader worker read, and the tables it then read payloads from.
+const upgradeWithReadAhead = Effect.fn("upgradeWithReadAhead")(function* ({
+  paddingMb = 128,
+  memoryBytes = 2 ** 34,
+  providerTurnRowid,
+}: {
+  readonly paddingMb?: number;
+  readonly memoryBytes?: number;
+  readonly providerTurnRowid?: string;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const filename = path.join(yield* fs.makeTempDirectoryScoped(), "state.sqlite");
+  yield* Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`PRAGMA journal_mode = WAL`;
+    yield* runMigrations({ toMigrationInclusive: 164 });
+    const padding = paddingMb * 1024 * 1024;
+    yield* sql`CREATE TABLE padding AS SELECT zeroblob(${padding}) AS bytes`;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_messages
+        (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+      VALUES ('message', 'thread', 'user', 0, '', '', '{"text":"text"}')
+    `;
+    if (providerTurnRowid) {
+      yield* sql.unsafe(`
+        INSERT INTO orchestration_v2_projection_provider_turns
+          (rowid, provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
+        VALUES (${providerTurnRowid}, 'turn', 'thread', 'provider', 'node', 1, 'completed', '{}')
+      `);
+    }
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+
+  const statements: Array<{ readonly text: string; readonly span: Tracer.Span }> = [];
+  const observe: Statement.Transformer = (statement, _sql, _fiber, span) =>
+    Effect.sync(() => {
+      statements.push({ text: statement.compile()[0], span });
+      return statement;
+    });
+  const upgraded = yield* NodeSqliteClient.readOnly(history).pipe(
+    Effect.provide(SqlitePersistence.layerFromPath(filename)),
+    Effect.provideService(Statement.CurrentTransformer, observe),
+    Effect.provideService(Statement.SpanPropagationEnabled, true),
+    Effect.provideService(HostProcess.Platform, "darwin"),
+    Effect.provideService(HostProcess.TotalMemoryBytes, () => memoryBytes),
+  );
+  assert.strictEqual(upgraded.at(-1)?.[0], BUILD_MIGRATION_HEAD);
+  const tables = (pattern: RegExp) =>
+    statements
+      .filter(({ span }) => span.attributes.get("db.connection") === "reader")
+      .flatMap(({ text }) => pattern.exec(text)?.[1] ?? []);
+  return {
+    ranges: tables(/MAX\(rowid\) FROM "orchestration_v2_projection_(\w+)"/),
+    payloads: tables(/FROM "orchestration_v2_projection_(\w+)" NOT INDEXED/),
+  };
+}, Effect.scoped);
+
+const SCANNED_TABLES = [
+  "provider_turns",
+  "context_transfers",
+  "subagents",
+  "runs",
+  "run_attempts",
+  "checkpoints",
+  "threads",
+  "context_handoffs",
+  "messages",
+];
+
+describe("read-ahead", () => {
+  it.effect("reads each scanned table once on the reader workers", () =>
+    Effect.gen(function* () {
+      const read = yield* upgradeWithReadAhead({});
+      assert.deepStrictEqual(read, { ranges: SCANNED_TABLES, payloads: ["messages"] });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("skips a small database", () =>
+    Effect.gen(function* () {
+      const read = yield* upgradeWithReadAhead({ paddingMb: 100 });
+      assert.deepStrictEqual(read, { ranges: [], payloads: [] });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("upgrades without reading payloads when memory is short", () =>
+    Effect.gen(function* () {
+      const read = yield* upgradeWithReadAhead({ memoryBytes: 0 });
+      assert.deepStrictEqual(read, { ranges: SCANNED_TABLES, payloads: [] });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("upgrades without further read-ahead once a table cannot be read", () =>
+    Effect.gen(function* () {
+      // node:sqlite rejects integers past 2^53, so reading this table's rowid range fails.
+      const read = yield* upgradeWithReadAhead({ providerTurnRowid: "9223372036854775807" });
+      assert.deepStrictEqual(read, { ranges: ["provider_turns"], payloads: [] });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("replaces a reader worker that stops answering, after 30 seconds in all", () =>
+    Effect.gen(function* () {
+      const held = yield* Queue.unbounded<() => void>();
+      const silent = new Set<NodeWorkerThreads.Worker>();
+      const sentToSilent: Array<string> = [];
+      const postMessage = NodeWorkerThreads.Worker.prototype.postMessage;
+      using _spy = vi
+        .spyOn(NodeWorkerThreads.Worker.prototype, "postMessage")
+        .mockImplementation(function (this: NodeWorkerThreads.Worker, ...args) {
+          const send = () => postMessage.apply(this, args);
+          const [message] = args as [{ readonly sql?: string } | undefined];
+          if (message?.sql?.includes("MAX(rowid)")) {
+            silent.add(this);
+            Queue.offerUnsafe(held, () => {
+              silent.delete(this);
+              send();
+            });
+            return;
+          }
+          if (message?.sql && silent.has(this)) sentToSilent.push(message.sql);
+          send();
+        });
+      const upgrade = yield* Effect.forkChild(upgradeWithReadAhead({}));
+      const answerLate = yield* Queue.take(held);
+      yield* TestClock.adjust("20 seconds");
+      answerLate();
+      // From the second table on, that worker never answers again.
+      yield* Queue.take(held);
+      yield* TestClock.adjust("10 seconds");
+      assert.deepStrictEqual(yield* Fiber.join(upgrade), {
+        ranges: ["provider_turns", "context_transfers"],
+        payloads: [],
+      });
+      // The reads that follow, which the app needs to open, go to a new worker.
+      assert.deepStrictEqual(sentToSilent, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
 
