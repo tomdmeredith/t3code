@@ -2143,6 +2143,89 @@ it.effect("a prepared index rechecks same-second edits after a large pack retry 
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
+it.effect.each([
+  { ruleChanges: false, title: "keeps its index when listing attribute files takes 54 seconds" },
+  { ruleChanges: true, title: "drops its index when an ignored attribute file changes meanwhile" },
+])("a preparation $title", ({ ruleChanges }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const { git, checkpointRef } = yield* makeCheckpointFixture(
+      yield* GitVcsDriver.makeVcsDriverShape(),
+      cwd,
+    );
+    yield* fs.makeDirectory(path.join(cwd, "docs"));
+    yield* fs.makeDirectory(path.join(cwd, "node_modules", "pkg"), { recursive: true });
+    yield* fs.writeFileString(path.join(cwd, ".gitignore"), "node_modules/\n.gitattributes\n");
+    yield* fs.writeFileString(path.join(cwd, "node_modules", "pkg", ".gitattributes"), "* text\n");
+    yield* fs.writeFileString(path.join(cwd, "docs", ".gitattributes"), "*.txt -text\n");
+    yield* fs.writeFileString(path.join(cwd, "docs", "a.txt"), "one\r\n");
+    const live = yield* VcsProcess.VcsProcess;
+    const listed: Array<string> = [];
+    let first = true;
+    let rebuilt = false;
+    const timeout = (input: VcsProcess.VcsProcessInput) =>
+      Effect.fail(
+        new VcsProcessTimeoutError({
+          operation: input.operation,
+          command: "git",
+          cwd,
+          timeoutMs: input.timeoutMs ?? 30_000,
+        }),
+      );
+    const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+      Effect.provideService(VcsProcess.VcsProcess, {
+        run: (input) => {
+          if (input.args.includes("read-tree")) rebuilt = true;
+          if (input.args.includes(":(glob)**/.gitattributes")) {
+            if ((input.timeoutMs ?? 30_000) < 54_000) return timeout(input);
+            return live
+              .run(input)
+              .pipe(Effect.tap(({ stdout }) => Effect.sync(() => listed.push(stdout))));
+          }
+          if (input.args.includes("add") && first) {
+            first = false;
+            return timeout(input);
+          }
+          if (input.args.includes("add") && ruleChanges && (input.timeoutMs ?? 0) > 30_000) {
+            return live
+              .run(input)
+              .pipe(
+                Effect.tap(() =>
+                  fs
+                    .writeFileString(path.join(cwd, "docs", ".gitattributes"), "*.txt  text\n")
+                    .pipe(Effect.orDie),
+                ),
+              );
+          }
+          return live.run(input);
+        },
+      }),
+    );
+    let job: Effect.Effect<void, VcsError> | undefined;
+    yield* Effect.flip(
+      driver.checkpoints.captureCheckpoint({
+        cwd,
+        checkpointRef,
+        onStagingTimeout: (prepare) => {
+          job = prepare;
+        },
+      }),
+    );
+    yield* job!;
+    assert.include(listed.join(""), "docs/.gitattributes");
+    assert.notInclude(listed.join(""), "node_modules/pkg");
+    rebuilt = false;
+    yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+    assert.strictEqual(rebuilt, ruleChanges);
+    assert.strictEqual(
+      (yield* git(["show", `${checkpointRef}:docs/a.txt`])).stdout,
+      ruleChanges ? "one\n" : "one\r\n",
+    );
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
 it.effect("a timed-out first checkpoint prepares blobs without publishing a stale snapshot", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

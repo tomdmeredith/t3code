@@ -2486,7 +2486,12 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             : undefined;
 
         const attributes = () =>
-          captureIndexes.preparationAttributes(input.cwd, commitEnv, captureIndex!.attributeFiles);
+          captureIndexes.preparationAttributes(
+            input.cwd,
+            commitEnv,
+            captureIndex!.attributeFiles,
+            CHECKPOINT_PREPARATION_TIMEOUT_MS,
+          );
         const before =
           preparing && captureIndex !== undefined
             ? yield* Effect.gen(function* () {
@@ -2581,6 +2586,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                 cwd: input.cwd,
                 args: [...indexConfig, ...durableWrite, "write-tree"],
                 env: commitEnv,
+                ...(preparing ? { timeoutMs: CHECKPOINT_PREPARATION_TIMEOUT_MS } : {}),
               })).stdout.trim();
         if (treeOid.length === 0) {
           return yield* new VcsProcessExitError({

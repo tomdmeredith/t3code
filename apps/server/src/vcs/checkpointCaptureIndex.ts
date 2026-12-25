@@ -768,19 +768,44 @@ export const make = (
   // A nested .gitattributes can change after Git reads its rules but before it stages
   // the file itself. Include ignored rules too, since Git reads those without staging them.
   const preparationAttributes = Effect.fn("GitVcsDriver.checkpoints.preparationAttributes")(
-    function* (cwd: string, env: NodeJS.ProcessEnv, external: ReadonlyArray<string>) {
-      const listing = yield* execute({
-        operation,
-        cwd,
-        env,
-        args: ["ls-files", "--cached", "--others", "-z", "--", ":(glob)**/.gitattributes"],
-        maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
-        outputMode: "error",
-      });
-      if (listing.stdout.includes("\uFFFD")) return undefined;
+    function* (
+      cwd: string,
+      env: NodeJS.ProcessEnv,
+      external: ReadonlyArray<string>,
+      timeoutMs: number,
+    ) {
+      // `--directory` names an ignored folder without walking it, unless it holds tracked files.
+      // Nothing in the folders it skips is staged, so their rules cannot matter.
+      const listings = yield* Effect.forEach(
+        [
+          ["--cached", "--others"],
+          ["--others", "--ignored", "--directory"],
+        ],
+        (selection) =>
+          execute({
+            operation,
+            cwd,
+            env,
+            args: [
+              "ls-files",
+              ...selection,
+              "--exclude-standard",
+              "-z",
+              "--",
+              ":(glob)**/.gitattributes",
+            ],
+            timeoutMs,
+            maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
+            outputMode: "error",
+          }),
+        { concurrency: "unbounded" },
+      );
       const files = new Set(external);
-      for (const name of listing.stdout.split("\0")) {
-        if (name !== "") files.add(path.join(cwd, name));
+      for (const { stdout } of listings) {
+        if (stdout.includes("\uFFFD")) return undefined;
+        for (const name of stdout.split("\0")) {
+          if (name !== "" && !name.endsWith("/")) files.add(path.join(cwd, name));
+        }
       }
       if (files.size === 0) return "";
       const paths = [...files].sort();
@@ -799,6 +824,7 @@ export const make = (
         env,
         args: ["hash-object", "--no-filters", "--stdin-paths"],
         stdin: paths.map(quoteGitPatchPath).join("\n") + "\n",
+        timeoutMs,
         maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
         outputMode: "error",
       });
