@@ -310,7 +310,7 @@ const upgradeWithReadAhead = Effect.fn("upgradeWithReadAhead")(function* ({
       statements.push({ text: statement.compile()[0], span });
       return statement;
     });
-  const upgraded = yield* history.pipe(
+  const upgraded = yield* NodeSqliteClient.readOnly(history).pipe(
     Effect.provide(SqlitePersistence.layerFromPath(filename)),
     Effect.provideService(Statement.CurrentTransformer, observe),
     Effect.provideService(Statement.SpanPropagationEnabled, true),
@@ -370,29 +370,41 @@ describe("read-ahead", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("upgrades when a reader worker stops answering, after 30 seconds in all", () =>
+  it.effect("replaces a reader worker that stops answering, after 30 seconds in all", () =>
     Effect.gen(function* () {
       const held = yield* Queue.unbounded<() => void>();
+      const silent = new Set<NodeWorkerThreads.Worker>();
+      const sentToSilent: Array<string> = [];
       const postMessage = NodeWorkerThreads.Worker.prototype.postMessage;
       using _spy = vi
         .spyOn(NodeWorkerThreads.Worker.prototype, "postMessage")
         .mockImplementation(function (this: NodeWorkerThreads.Worker, ...args) {
           const send = () => postMessage.apply(this, args);
           const [message] = args as [{ readonly sql?: string } | undefined];
-          if (message?.sql?.includes("MAX(rowid)")) Queue.offerUnsafe(held, send);
-          else send();
+          if (message?.sql?.includes("MAX(rowid)")) {
+            silent.add(this);
+            Queue.offerUnsafe(held, () => {
+              silent.delete(this);
+              send();
+            });
+            return;
+          }
+          if (message?.sql && silent.has(this)) sentToSilent.push(message.sql);
+          send();
         });
       const upgrade = yield* Effect.forkChild(upgradeWithReadAhead({}));
       const answerLate = yield* Queue.take(held);
       yield* TestClock.adjust("20 seconds");
       answerLate();
-      // The second table's read never reaches its worker.
+      // From the second table on, that worker never answers again.
       yield* Queue.take(held);
       yield* TestClock.adjust("10 seconds");
       assert.deepStrictEqual(yield* Fiber.join(upgrade), {
         ranges: ["provider_turns", "context_transfers"],
         payloads: [],
       });
+      // The reads that follow, which the app needs to open, go to a new worker.
+      assert.deepStrictEqual(sentToSilent, []);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

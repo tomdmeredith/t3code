@@ -662,6 +662,7 @@ const readTablesAhead = Effect.fn("Migrations.readTablesAhead")(
   },
   (effect) =>
     NodeSqliteClient.readOnly(effect).pipe(
+      NodeSqliteClient.replaceInterruptedReaders,
       Effect.as(true),
       Effect.orElseSucceed(() => false),
     ),
@@ -833,7 +834,6 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
           Effect.timed,
         );
         readAheadLeft = Duration.subtract(readAheadLeft, spent);
-        // The next read could wait for the same stuck reader.
         if (!worked) tablesToRead.clear();
       }
       executedMigrations.push(...(yield* run({ loader: makeMigrationLoader(id) })));
