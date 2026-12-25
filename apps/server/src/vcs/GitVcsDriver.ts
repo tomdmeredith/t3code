@@ -52,6 +52,7 @@ import {
 } from "@t3tools/contracts/vcs";
 import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { quoteGitPatchPath, unquoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { parseGitfileTarget } from "../project/worktreeContainer.ts";
 import {
@@ -1293,6 +1294,8 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   // Checkpoints must handle existing paths beyond Windows MAX_PATH, even when
   // core.longpaths is disabled in the user's Git configuration.
   const longPaths = hostPlatform === "win32" ? ["-c", "core.longpaths=true"] : [];
+  // Batch fsync can lose the pack when Git stages a loose object before a large file.
+  const lostPackFolders = new Set<string>();
   // `> NUL` in a POSIX shell creates a real file on Windows that Git can neither open nor remove,
   // which fails all of `git add` and `git clean`. Git matches a pathspec against every path, so
   // only folders where staging has failed on such a file pay for one.
@@ -1372,6 +1375,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   };
 
   const captureIndexes = CheckpointCaptureIndex.make(execute, fileSystem, path);
+  // Preparation runs outside the workspace lock. A real save must supersede the
+  // outstanding job for that folder, even when both captures produced the same tree.
+  const indexSaves = yield* KeyedLock.make<string>();
+  const preparingFolders = new Set<string>();
 
   // Index files known to hold no assume-unchanged or skip-worktree entry, by the checksum Git
   // writes at the end of the index over its whole content, flags included. A stat can match a
@@ -1676,6 +1683,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   } = {
     once: Effect.fn("GitVcsDriver.checkpoints.captureCheckpoint")(function* (input: CaptureInput) {
       const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
+      const preparing = input.prepareObjectsIn !== undefined;
+      if (preparing) {
+        yield* Effect.acquireRelease(
+          Effect.sync(() => preparingFolders.add(input.cwd)),
+          () => Effect.sync(() => preparingFolders.delete(input.cwd)),
+        );
+      }
       // git add rejects a pathspec naming an ignored folder, and skips that folder anyway.
       const exclusionPathspecs = excludedPathspecs(
         input.excludePaths === undefined || input.excludePaths.length === 0
@@ -1684,7 +1698,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       );
       const { gitCommonDir, indexPath, topLevel, prefix, headExists, head } =
         yield* resolveCaptureRepository(input.cwd);
-      const preparing = input.prepareObjectsIn !== undefined;
       if (preparing && input.prepareObjectsIn !== gitCommonDir) return null;
       // Read the reflog alongside scratch index preparation, but finish before staging so a
       // branch switch during staging still belongs to the next checkpoint.
@@ -1852,12 +1865,17 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           });
           sparseCheckout = /--(?:\[no-\])?sparse\b/.test(`${help.stdout}${help.stderr}`);
         }
+        const fingerprint = (current: typeof config) =>
+          captureIndexes.fingerprint({
+            cwd: input.cwd,
+            config: `${current.exitCode}\0${current.stdout}`,
+            gitCommonDir,
+            topLevel: topLevel!,
+            prefix,
+            hostEnv,
+          });
         const captureIndex =
-          preparing ||
-          head === undefined ||
-          topLevel === undefined ||
-          sparseCheckout ||
-          workspaceIgnored
+          head === undefined || topLevel === undefined || sparseCheckout || workspaceIgnored
             ? undefined
             : {
                 location: captureIndexes.locate({
@@ -1865,17 +1883,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                   checkpointRef: input.checkpointRef,
                   cwd: input.cwd,
                 }),
-                fingerprint: yield* captureIndexes.fingerprint({
-                  cwd: input.cwd,
-                  config: `${config.exitCode}\0${config.stdout}`,
-                  gitCommonDir,
-                  topLevel,
-                  prefix,
-                  hostEnv,
-                }),
+                ...(yield* fingerprint(config)),
               };
         const claimed =
-          captureIndex === undefined || input.rebuildIndex === true
+          preparing || captureIndex === undefined || input.rebuildIndex === true
             ? undefined
             : yield* captureIndexes.claim({
                 ...captureIndex,
@@ -2390,6 +2401,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               ...indexConfig,
               ...durableWrite,
               ...longPaths,
+              ...(lostPackFolders.has(input.cwd) ? ["-c", "core.fsyncMethod=fsync"] : []),
               // safecrlf=true refuses LF files under CRLF conversion; capture them as Git's default does.
               "-c",
               "core.safecrlf=false",
@@ -2411,6 +2423,11 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               classifyFailure: (stderr) => {
                 if (hostPlatform === "win32" && /["'/]nul["']/i.test(stderr))
                   nulFileFolders.add(input.cwd);
+                if (
+                  (hostPlatform === "darwin" || hostPlatform === "win32") &&
+                  /unable to rename temporary file to '[^\r\n]*[\\/]pack[\\/]pack-/.test(stderr)
+                )
+                  lostPackFolders.add(input.cwd);
                 return null;
               },
             },
@@ -2418,12 +2435,20 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         const stageFiles = (exclusions: ReadonlyArray<string>, ignoreErrors = false) =>
           Effect.suspend(() => {
             const excluded = nulFileFolders.has(input.cwd);
+            const plainFsync = lostPackFolders.has(input.cwd);
             return addFiles(exclusions, ignoreErrors).pipe(
               Effect.catchIf(
                 (error) =>
                   error._tag === "VcsProcessExitError" &&
                   !excluded &&
                   nulFileFolders.has(input.cwd),
+                () => addFiles(exclusions, ignoreErrors),
+              ),
+              Effect.catchIf(
+                (error) =>
+                  error._tag === "VcsProcessExitError" &&
+                  !plainFsync &&
+                  lostPackFolders.has(input.cwd),
                 () => addFiles(exclusions, ignoreErrors),
               ),
             );
@@ -2460,6 +2485,19 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             ? `${lastMove.at} ${headMoves.filter((move) => move.at === lastMove.at).length}`
             : undefined;
 
+        const attributes = () =>
+          captureIndexes.preparationAttributes(input.cwd, commitEnv, captureIndex!.attributeFiles);
+        const before =
+          preparing && captureIndex !== undefined
+            ? yield* Effect.gen(function* () {
+                const { mtime } = yield* fileSystem.stat(privateObjects);
+                if (Option.isNone(mtime)) return undefined;
+                return {
+                  at: Math.floor(mtime.value.getTime() / 1000) - 1,
+                  attributes: yield* attributes(),
+                };
+              }).pipe(Effect.orElseSucceed(() => undefined))
+            : undefined;
         yield* stageFiles([]).pipe(
           Effect.catchTags({
             VcsProcessExitError: (error) =>
@@ -2523,12 +2561,15 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           }),
         );
 
-        // Files can change while preparing. Only a new capture at a turn boundary may
-        // write a tree, a kept index or a ref. LFS runs its own filter again on that capture.
-        if (preparing) {
-          yield* publishObjects;
-          return null;
-        }
+        // Plain fsync flushes each new file on its own. Once no big file is being stored, batch is safe.
+        if (
+          lostPackFolders.has(input.cwd) &&
+          !(yield* fileSystem.readDirectory(path.join(privateObjects, "pack")).pipe(
+            Effect.map((files) => files.some((file) => file.endsWith(".pack"))),
+            Effect.orElseSucceed(() => false),
+          ))
+        )
+          lostPackFolders.delete(input.cwd);
 
         // A claim can repair entries and add always rescans the workspace. Only the exact
         // index that wrote the saved tree can still use it, including after those repairs.
@@ -2549,6 +2590,36 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             exitCode: 0,
             detail: "git write-tree returned an empty tree oid.",
           });
+        }
+        const saveIndex = (indexFile: string) =>
+          indexSaves.withLock(
+            input.cwd,
+            Effect.suspend(() => {
+              if (!captureIndex || (preparing && !preparingFolders.has(input.cwd)))
+                return Effect.void;
+              preparingFolders.delete(input.cwd);
+              return captureIndexes.save({ ...captureIndex, indexFile, tree: treeOid });
+            }),
+          );
+        if (preparing) {
+          yield* publishLfsObjects;
+          yield* publishObjects;
+          if (
+            !captureIndex ||
+            !before ||
+            before.at <= 0 ||
+            before.attributes === undefined ||
+            before.attributes !== (yield* attributes()) ||
+            captureIndex.fingerprint !==
+              (yield* fingerprint(yield* readCaptureConfig(input.cwd))).fingerprint
+          )
+            return null;
+          // write-tree can advance the index time. Git may compare only whole seconds, so
+          // make it recheck even same-size edits made while this background add was running.
+          if (yield* Effect.isSuccess(fileSystem.utimes(tempIndexPath, before.at, before.at))) {
+            yield* saveIndex(tempIndexPath);
+          }
+          return null;
         }
         // Git converts a file whose stat is unchanged by the rules it was first hashed under.
         if (
@@ -2764,13 +2835,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           cwd: input.cwd,
           args: [...durableWrite, "update-ref", input.checkpointRef, commitOid],
         });
-        if (captureIndex !== undefined && keptIndex) {
-          yield* captureIndexes.save({
-            ...captureIndex,
-            indexFile: keptIndexPath,
-            tree: treeOid,
-          });
-        }
+        if (keptIndex) yield* saveIndex(keptIndexPath);
         if (previous === null) return null;
         // A turn start is committed at the previous checkpoint's time, after `landedOn`.
         return {
@@ -2978,14 +3043,14 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         }),
         fingerprint: Effect.gen(function* () {
           const config = yield* readCaptureConfig(input.cwd);
-          return yield* captureIndexes.fingerprint({
+          return (yield* captureIndexes.fingerprint({
             cwd: input.cwd,
             config: `${config.exitCode}\0${config.stdout}`,
             gitCommonDir,
             topLevel,
             prefix,
             hostEnv: yield* HostProcess.Environment,
-          });
+          })).fingerprint;
         }),
         topLevel,
         prefix,

@@ -2032,6 +2032,117 @@ it.effect("restores empty checkpoints without changing paths outside the workspa
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
+it.effect("a prepared index rechecks same-second edits after a large pack retry times out", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const { git, checkpointRef } = yield* makeCheckpointFixture(
+      yield* GitVcsDriver.makeVcsDriverShape(),
+      cwd,
+    );
+    yield* git(["config", "core.bigFileThreshold", "1k"]);
+    yield* git(["config", "core.trustctime", "false"]);
+    yield* git(["config", "core.checkStat", "minimal"]);
+    yield* fs.writeFileString(path.join(cwd, "media.bin"), "x".repeat(2048));
+    const file = path.join(cwd, "a.txt");
+    const live = yield* VcsProcess.VcsProcess;
+    let first = true;
+    let rebuilt = false;
+    let second = 0;
+    const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(VcsProcess.VcsProcess, {
+        run: (input) => {
+          if (input.args.includes("read-tree")) rebuilt = true;
+          if (input.args.includes("add")) {
+            if (
+              input.args.findLast((arg) => arg.startsWith("core.fsyncMethod=")) ===
+              "core.fsyncMethod=batch"
+            ) {
+              input.classifyFailure?.(
+                "fatal: unable to rename temporary file to '/pack/pack-123.pack'",
+              );
+              return Effect.fail(
+                new VcsProcessExitError({
+                  operation: input.operation,
+                  command: "git",
+                  cwd,
+                  exitCode: 128,
+                  detail: "lost pack",
+                }),
+              );
+            }
+            if (first) {
+              first = false;
+              assert.isFalse(input.args.includes("--ignore-errors"));
+              return Effect.fail(
+                new VcsProcessTimeoutError({
+                  operation: input.operation,
+                  command: "git",
+                  cwd,
+                  timeoutMs: 30_000,
+                }),
+              );
+            }
+            if ((input.timeoutMs ?? 0) > 30_000) {
+              return Effect.gen(function* () {
+                const info = yield* fs.stat(input.env!.GIT_OBJECT_DIRECTORY!);
+                second = Math.floor(Option.getOrThrow(info.mtime).getTime() / 1000);
+                yield* fs.writeFileString(file, "first");
+                yield* fs.utimes(file, second, second);
+                const result = yield* live.run(input);
+                // Model a long add finishing in a later second without waiting for a clock tick.
+                yield* fs.utimes(input.env!.GIT_INDEX_FILE!, second + 2, second + 2);
+                yield* fs.writeFileString(file, "later");
+                yield* fs.utimes(file, second, second);
+                return result;
+              }).pipe(Effect.catchTags({ PlatformError: Effect.die }));
+            }
+          }
+          if (input.args.includes("write-tree") && second > 0) {
+            return live
+              .run(input)
+              .pipe(
+                Effect.tap(() =>
+                  fs.utimes(input.env!.GIT_INDEX_FILE!, second + 2, second + 2).pipe(Effect.orDie),
+                ),
+              );
+          }
+          return live.run(input);
+        },
+      }),
+    );
+    const jobs: Array<Effect.Effect<void, VcsError>> = [];
+    const failure = yield* Effect.flip(
+      driver.checkpoints.captureCheckpoint({
+        cwd,
+        checkpointRef,
+        onStagingTimeout: (job) => jobs.push(job),
+      }),
+    );
+    assert.strictEqual(failure._tag, "VcsProcessTimeoutError");
+    assert.lengthOf(jobs, 1);
+    yield* jobs[0]!;
+    second = 0;
+    assert.strictEqual((yield* git(["for-each-ref", "refs/t3"])).stdout, "");
+    rebuilt = false;
+    const target = CheckpointRef.make("refs/t3/other/0");
+    yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef: target });
+    assert.isFalse(rebuilt);
+    assert.strictEqual((yield* git(["show", `${target}:a.txt`])).stdout, "later");
+    const fresh = CheckpointRef.make("refs/t3/fresh/0");
+    yield* (yield* GitVcsDriver.makeVcsDriverShape()).checkpoints.captureCheckpoint({
+      cwd,
+      checkpointRef: fresh,
+    });
+    assert.strictEqual(
+      (yield* git(["rev-parse", `${target}^{tree}`])).stdout,
+      (yield* git(["rev-parse", `${fresh}^{tree}`])).stdout,
+    );
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
 it.effect("a timed-out first checkpoint prepares blobs without publishing a stale snapshot", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

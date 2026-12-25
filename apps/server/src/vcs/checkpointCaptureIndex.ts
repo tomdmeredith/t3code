@@ -7,6 +7,7 @@ import type * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { VcsCheckpointStorageError } from "@t3tools/contracts/vcs";
+import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 
 import { IN_PROCESS_INDEX_DIFF_MAX_BYTES, indexHasAdditionalEntries } from "./gitIndexStat.ts";
 import type * as VcsDriver from "./VcsDriver.ts";
@@ -189,16 +190,19 @@ export const make = (
       ) {
         if (end + 1 < input.prefix.length) parents.push(input.prefix.slice(0, end + 1));
       }
-      const signatures = yield* Effect.forEach(
-        [
-          path.join(input.gitCommonDir, "info", "attributes"),
-          // Git reads relative paths after moving to the working-tree root.
-          globalAttributes === "" ? "" : path.resolve(input.topLevel, globalAttributes),
-          ...parents.map((parent) => path.join(input.topLevel, parent, ".gitattributes")),
-        ],
-        (file) => (file === "" ? Effect.succeed("-") : statSignature(fileSystem, file)),
+      const sources = [
+        path.join(input.gitCommonDir, "info", "attributes"),
+        // Git reads relative paths after moving to the working-tree root.
+        globalAttributes === "" ? "" : path.resolve(input.topLevel, globalAttributes),
+        ...parents.map((parent) => path.join(input.topLevel, parent, ".gitattributes")),
+      ];
+      const signatures = yield* Effect.forEach(sources, (file) =>
+        file === "" ? Effect.succeed("-") : statSignature(fileSystem, file),
       );
-      return `${input.config}\0${signatures.join("\0")}`;
+      return {
+        fingerprint: `${input.config}\0${signatures.join("\0")}`,
+        attributeFiles: sources.filter((_, index) => signatures[index] !== "-"),
+      };
     },
   );
 
@@ -761,6 +765,48 @@ export const make = (
       outputMode: "truncate",
     }).pipe(Effect.map((result) => result.stdout.length > 0));
 
+  // A nested .gitattributes can change after Git reads its rules but before it stages
+  // the file itself. Include ignored rules too, since Git reads those without staging them.
+  const preparationAttributes = Effect.fn("GitVcsDriver.checkpoints.preparationAttributes")(
+    function* (cwd: string, env: NodeJS.ProcessEnv, external: ReadonlyArray<string>) {
+      const listing = yield* execute({
+        operation,
+        cwd,
+        env,
+        args: ["ls-files", "--cached", "--others", "-z", "--", ":(glob)**/.gitattributes"],
+        maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
+        outputMode: "error",
+      });
+      if (listing.stdout.includes("\uFFFD")) return undefined;
+      const files = new Set(external);
+      for (const name of listing.stdout.split("\0")) {
+        if (name !== "") files.add(path.join(cwd, name));
+      }
+      if (files.size === 0) return "";
+      const paths = [...files].sort();
+      for (const absolute of paths) {
+        if (
+          (yield* fileSystem.stat(absolute)).type !== "File" ||
+          (yield* Effect.isSuccess(fileSystem.readLink(absolute)))
+        )
+          return undefined;
+      }
+      // A same-size rewrite can preserve the timestamp. Compare Git's raw blob IDs
+      // without running clean filters or adding ignored attributes to the store.
+      const hashes = yield* execute({
+        operation,
+        cwd,
+        env,
+        args: ["hash-object", "--no-filters", "--stdin-paths"],
+        stdin: paths.map(quoteGitPatchPath).join("\n") + "\n",
+        maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
+        outputMode: "error",
+      });
+      return `${paths.join("\0")}\0${hashes.stdout}`;
+    },
+    Effect.orElseSucceed(() => undefined),
+  );
+
   /** Keeps a published capture's index, hard-linked before anything else rewrote it, for the next. */
   const save = Effect.fn("GitVcsDriver.checkpoints.saveCaptureIndex")(
     function* (input: {
@@ -796,8 +842,15 @@ export const make = (
       if (rulesChanged) yield* fileSystem.remove(metaFile);
       // Named by its tree, so a racing save can never pair one capture's index with another's meta.
       const indexName = `index.${input.tree}`;
-      yield* fileSystem.rename(input.indexFile, path.join(directory, indexName));
-      yield* fileSystem.rename(`${metaFile}.tmp`, metaFile);
+      const target = path.join(directory, indexName);
+      yield* Effect.gen(function* () {
+        yield* fileSystem.rename(input.indexFile, target);
+        yield* fileSystem
+          .rename(`${metaFile}.tmp`, metaFile)
+          .pipe(
+            Effect.onError(() => fileSystem.remove(target, { force: true }).pipe(Effect.ignore)),
+          );
+      }).pipe(Effect.uninterruptible);
       lastSaved = input.location;
       yield* Effect.forEach(
         (yield* fileSystem.readDirectory(directory)).filter(
@@ -835,10 +888,24 @@ export const make = (
     },
     (effect, input) =>
       effect.pipe(
+        Effect.onError(() =>
+          fileSystem
+            .remove(path.join(input.location.directory, "meta.json.tmp"), { force: true })
+            .pipe(Effect.ignore),
+        ),
         Effect.ignore,
         Effect.ensuring(fileSystem.remove(input.indexFile, { force: true }).pipe(Effect.ignore)),
       ),
   );
 
-  return { locate, checksum, fingerprint, claim, unchanged, attributesChanged, save };
+  return {
+    locate,
+    checksum,
+    fingerprint,
+    claim,
+    unchanged,
+    attributesChanged,
+    preparationAttributes,
+    save,
+  };
 };
