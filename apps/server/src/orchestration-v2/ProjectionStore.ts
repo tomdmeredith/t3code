@@ -3241,6 +3241,65 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       WHERE owned.owner_node_id IS NOT NULL AND owner.thread_id = ${threadId}
     `;
 
+    // Provider threads of this thread's tasks, settled ones too, in the sessions this thread uses.
+    // One Codex session can hold every Codex thread of the account, and one lead thread can own
+    // thousands of tasks, so this walks whichever side is smaller. Counts read only indexes and
+    // stop early: tasks at a small session's size, session threads one past the task count.
+    const taskProviderThreadRowidsInOwnSessions = (
+      threadId: ThreadId,
+      condition: Statement.Fragment = sql``,
+    ) => {
+      const sessionThreads = sql`
+        SELECT rowid FROM orchestration_v2_projection_provider_threads
+          INDEXED BY orchestration_v2_projection_provider_threads_session_idx
+        WHERE provider_session_id IN (
+          SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings
+          WHERE thread_id = ${threadId}
+        )`;
+      const fewerTasks = sql`EXISTS (
+        ${sessionThreads}
+        LIMIT 1 OFFSET (
+          SELECT COUNT(*) FROM (
+            SELECT rowid FROM orchestration_v2_projection_subagents
+              INDEXED BY orchestration_v2_projection_subagents_thread_idx
+            WHERE thread_id = ${threadId}
+            LIMIT (
+              SELECT CASE WHEN COUNT(*) < 100 THEN COUNT(*) ELSE -1 END
+              FROM (${sessionThreads} LIMIT 100)
+            )
+          )
+        )
+      )`;
+      // The choice sits in the lists that drive each walk, so the other walk never starts.
+      return sql`
+        SELECT shared.rowid FROM orchestration_v2_projection_provider_threads AS shared
+          INDEXED BY orchestration_v2_projection_provider_threads_session_idx
+        WHERE shared.provider_session_id IN (
+            SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings
+            WHERE thread_id = ${threadId} AND NOT ${fewerTasks}
+          )
+          AND EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_subagents AS owner
+            WHERE owner.provider_thread_id = shared.provider_thread_id
+              AND owner.thread_id = ${threadId}
+          )
+          ${condition}
+        UNION
+        SELECT shared.rowid FROM orchestration_v2_projection_subagents AS owner
+          INDEXED BY orchestration_v2_projection_subagents_thread_idx
+        CROSS JOIN orchestration_v2_projection_provider_threads AS shared
+          ON shared.provider_thread_id = owner.provider_thread_id
+        WHERE owner.thread_id IN (
+            SELECT thread_id FROM orchestration_v2_projection_provider_session_bindings
+            WHERE thread_id = ${threadId} AND ${fewerTasks}
+          )
+          AND +shared.provider_session_id IN (
+            SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings
+            WHERE thread_id = ${threadId}
+          )
+          ${condition}`;
+    };
+
     const keepRecordedRunField = (payload: Statement.Fragment, path: string) => sql`
       CASE
         WHEN json_type(excluded.payload_json, ${path}) IS NULL
@@ -6595,22 +6654,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 AND ${providerThreadHasPendingBackgroundTasks}
               ${
                 filter.omitSettledSubagentRecords === true
-                  ? sql`UNION
-              SELECT rowid FROM orchestration_v2_projection_provider_threads AS shared
-                INDEXED BY orchestration_v2_projection_provider_threads_session_idx
-              WHERE provider_session_id IN (
-                  SELECT provider_session_id
-                  FROM orchestration_v2_projection_provider_session_bindings
-                  WHERE thread_id = ${threadId}
-                )
-                AND EXISTS (
-                  SELECT 1 FROM orchestration_v2_projection_subagents AS owner
-                  WHERE owner.provider_thread_id = shared.provider_thread_id
-                    AND owner.thread_id = ${threadId}
-                )
-                AND CASE WHEN json_valid(shared.payload_json)
+                  ? sql`UNION ${taskProviderThreadRowidsInOwnSessions(
+                      threadId,
+                      sql`AND CASE WHEN json_valid(shared.payload_json)
                   THEN json_array_length(shared.payload_json, '$.pendingBackgroundTasks') > 0
-                  ELSE 0 END`
+                  ELSE 0 END`,
+                    )}`
                   : sql``
               }
             ) AS matched
@@ -6644,18 +6693,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND provider_thread_id IS NOT NULL
               )
               UNION
-              SELECT rowid FROM orchestration_v2_projection_provider_threads AS shared
-                INDEXED BY orchestration_v2_projection_provider_threads_session_idx
-              WHERE provider_session_id IN (
-                  SELECT provider_session_id
-                  FROM orchestration_v2_projection_provider_session_bindings
-                  WHERE thread_id = ${threadId}
-                )
-                AND EXISTS (
-                  SELECT 1 FROM orchestration_v2_projection_subagents AS owner
-                  WHERE owner.provider_thread_id = shared.provider_thread_id
-                    AND owner.thread_id = ${threadId}
-                )
+              ${taskProviderThreadRowidsInOwnSessions(threadId)}
             )`
                 : sql`(thread_id = ${threadId}
                OR owner_node_id IN (${nodesOwningProviderThreads(threadId)})

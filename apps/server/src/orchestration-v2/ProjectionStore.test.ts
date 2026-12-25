@@ -2709,8 +2709,16 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
       .toSorted(),
     [...kept, "settled-subagent"],
   );
-  // No read of a dispatch walks every task of the thread.
-  for (const table of ["nodes", "subagents", "provider_threads"]) {
+  // No read of a dispatch walks every task of the thread. Only the shared session's branch may
+  // start from the tasks: the steps below prove it stops once they outnumber the session's threads.
+  const taskWalk = (columns: string) =>
+    `SEARCH ${columns} orchestration_v2_projection_subagents_thread_idx (thread_id=?)`;
+  const countedTasks = taskWalk("orchestration_v2_projection_subagents USING COVERING INDEX");
+  for (const [table, guardedWalks] of [
+    ["nodes", []],
+    ["subagents", []],
+    ["provider_threads", [countedTasks, taskWalk("owner USING INDEX"), countedTasks]],
+  ] as const) {
     const query = dispatchTrace.statements.find((statement) =>
       statement.includes(`FROM orchestration_v2_projection_${table}`),
     );
@@ -2720,7 +2728,58 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     )).filter((row) =>
       /subagents_\w+ \(thread_id=\?\)|SCAN \w*(subagent|task|settled)/.test(row.detail),
     );
-    assert.deepEqual(walks, [], table);
+    assert.deepEqual(
+      walks.map((row) => row.detail),
+      [...guardedWalks],
+      table,
+    );
+  }
+  const sharedReads: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+  yield* store
+    .getThreadRecords(threadId, ["providerThreads"], { omitSettledSubagentRecords: true })
+    .pipe(
+      Effect.provideService(Statement.CurrentTransformer, (statement) => {
+        sharedReads.push(statement.compile());
+        return Effect.succeed(statement);
+      }),
+    );
+  const sharedRead = sharedReads.find(([query]) =>
+    query.includes("FROM orchestration_v2_projection_provider_threads"),
+  );
+  assert.isDefined(sharedRead);
+  const copyPath = "file:/shared-session-steps?vfs=memdb";
+  {
+    using copy = new NodeSqlite.DatabaseSync(copyPath);
+    yield* sql`VACUUM INTO ${copyPath}`;
+    const copyRows = (table: string, id: string, source: string, rows: number) => {
+      const columns = copy
+        .prepare(`SELECT name FROM pragma_table_info('orchestration_v2_projection_${table}')`)
+        .all()
+        .map((column) => String(column.name));
+      copy.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${rows})
+        INSERT INTO orchestration_v2_projection_${table}
+        SELECT ${columns.map((column) => (column === id ? `${id} || ':' || hex(randomblob(8))` : column))}
+        FROM n CROSS JOIN orchestration_v2_projection_${table} WHERE ${id} = '${source}'`);
+    };
+    const read = () => {
+      const statement = copy.prepare(sharedRead![0]);
+      const rows = statement.all(...(sharedRead![1] as ReadonlyArray<NodeSqlite.SQLInputValue>));
+      return { rows: rows.length, steps: statement.stat("vmStep") };
+    };
+    // Tasks outnumber the session's one provider thread: more settled tasks cost nothing.
+    const fewTasks = read();
+    assert.strictEqual(fewTasks.rows, kept.length + 1);
+    copyRows("subagents", "subagent_id", "node:settled-subagents:delivered", 1_000);
+    assert.deepEqual(read(), fewTasks);
+    copy.exec(`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id LIKE
+      'node:settled-subagents:delivered:%'`);
+    // The session's provider threads outnumber the tasks: other threads' ones cost nothing.
+    const source = "provider-thread:settled-subagents:acknowledged";
+    copyRows("provider_threads", "provider_thread_id", source, 100);
+    const largeSession = read();
+    copyRows("provider_threads", "provider_thread_id", source, 1_000);
+    assert.deepEqual(read(), largeSession);
+    assert.strictEqual(largeSession.rows, fewTasks.rows);
   }
   // Both reads stay inside their indexes: no scan of the thread's nodes or provider threads.
   // A dispatcher's statistics: the mostly NULL owner and session indexes match every row.
