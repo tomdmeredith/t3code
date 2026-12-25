@@ -2261,6 +2261,13 @@ it.effect.each([
     );
     yield* git(["config", "core.bigFileThreshold", "1m"]);
     const crypto = yield* SecureRandom.SecureRandom;
+    // Neither is stored: Git keeps a link's text, and the capture leaves the folder out.
+    const outside = path.join(yield* fs.makeTempDirectoryScoped(), "log");
+    yield* fs.writeFile(outside, new Uint8Array(1024 * 1024));
+    yield* fs.symlink(outside, path.join(cwd, "link"));
+    yield* fs.makeDirectory(path.join(cwd, "excluded"));
+    yield* fs.copyFile(outside, path.join(cwd, "excluded", "log"));
+    const excludePaths = ["excluded"];
     for (const name of files) {
       yield* fs.writeFile(
         path.join(cwd, name),
@@ -2294,10 +2301,10 @@ it.effect.each([
       job = prepare;
     };
     yield* Effect.flip(
-      driver.checkpoints.captureCheckpoint({ cwd, checkpointRef, onStagingTimeout }),
+      driver.checkpoints.captureCheckpoint({ cwd, checkpointRef, excludePaths, onStagingTimeout }),
     );
     yield* job!;
-    yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+    yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef, excludePaths });
     assert.isFalse(adds[0]);
     assert.strictEqual(adds[1], whole);
     assert.isFalse(adds.at(-1));

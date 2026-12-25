@@ -1674,7 +1674,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   // object is already stored. For media that takes minutes and saves nothing, so recovery skips it
   // when samples of every such file stay within a tenth of their size.
   const bigFilesResistCompression = Effect.fnUntraced(
-    function* (cwd: string, env: NodeJS.ProcessEnv) {
+    function* (cwd: string, env: NodeJS.ProcessEnv, exclusions: ReadonlyArray<string>) {
       const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
       const configured = yield* execute({
         operation,
@@ -1696,20 +1696,24 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           "-z",
           "--",
           ".",
+          ...exclusions,
         ],
         env,
         timeoutMs: CHECKPOINT_PREPARATION_TIMEOUT_MS,
         maxOutputBytes: WORKSPACE_FILES_MAX_OUTPUT_BYTES,
         outputMode: "error",
       });
+      // A name that is not UTF-8 could hide a file that does shrink.
+      if (changed.stdoutInvalidUtf8) return false;
       const big = (yield* Effect.forEach(
         splitNullSeparatedGitStdoutPaths(changed),
         (entry) => {
           const file = path.join(cwd, entry);
           return fileSystem.stat(file).pipe(
-            Effect.map(({ type, size }) =>
-              type === "File" && size >= threshold ? [{ file, size }] : [],
-            ),
+            Effect.filterOrFail(({ type, size }) => type === "File" && size >= threshold),
+            // Git stores a link's text, not the file it points to.
+            Effect.tap(() => Effect.flip(fileSystem.readLink(file))),
+            Effect.map(({ size }) => [{ file, size }]),
             // Modified files include deleted ones.
             Effect.orElseSucceed(() => []),
           );
@@ -2463,7 +2467,8 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           ),
         );
 
-        const storeWhole = preparing && (yield* bigFilesResistCompression(input.cwd, commitEnv));
+        const storeWhole =
+          preparing && (yield* bigFilesResistCompression(input.cwd, commitEnv, exclusionPathspecs));
         const addFiles = (exclusions: ReadonlyArray<string>, ignoreErrors: boolean) =>
           gitCommand(
             vcsProcess,
