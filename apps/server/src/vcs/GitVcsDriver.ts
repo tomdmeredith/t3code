@@ -1,4 +1,5 @@
 import * as NodeBuffer from "node:buffer";
+import * as NodeZlib from "node:zlib";
 
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
@@ -670,6 +671,7 @@ const FLAGGED_INDEX_ENTRIES_MAX_BYTES = 1024 * 1024;
 const CHECKPOINT_RECOVERY_MAX_CANDIDATES = 64;
 const CHECKPOINT_RECOVERY_TIMEOUT = "5 seconds";
 const CHECKPOINT_PREPARATION_TIMEOUT_MS = 5 * 60_000;
+const BIG_FILES_MAX_SAMPLED = 64;
 const STALE_CHECKPOINT_SCRATCH_MAX_AGE_MS = 60 * 60_000;
 const CHECKPOINT_INDEX_PREFIX = "t3-checkpoint-index-t";
 const parseCheckpointIndexCreatedAt = (name: string): number | null => {
@@ -1668,6 +1670,75 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     }
   });
 
+  // Git compresses each file over core.bigFileThreshold every time it stages one, even when the
+  // object is already stored. For media that takes minutes and saves nothing, so recovery skips it
+  // when samples of every such file stay within a tenth of their size.
+  const bigFilesResistCompression = Effect.fnUntraced(
+    function* (cwd: string, env: NodeJS.ProcessEnv) {
+      const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
+      const configured = yield* execute({
+        operation,
+        cwd,
+        args: ["config", "--type=int", "--get", "core.bigFileThreshold"],
+        allowNonZeroExit: true,
+      });
+      const threshold = Number(configured.stdout.trim() || 512 * 1024 * 1024);
+      const changed = yield* execute({
+        operation,
+        cwd,
+        args: [
+          ...indexConfig,
+          ...longPaths,
+          "ls-files",
+          "--others",
+          "--modified",
+          "--exclude-standard",
+          "-z",
+          "--",
+          ".",
+        ],
+        env,
+        timeoutMs: CHECKPOINT_PREPARATION_TIMEOUT_MS,
+        maxOutputBytes: WORKSPACE_FILES_MAX_OUTPUT_BYTES,
+        outputMode: "error",
+      });
+      const big = (yield* Effect.forEach(
+        splitNullSeparatedGitStdoutPaths(changed),
+        (entry) => {
+          const file = path.join(cwd, entry);
+          return fileSystem.stat(file).pipe(
+            Effect.map(({ type, size }) =>
+              type === "File" && size >= threshold ? [{ file, size }] : [],
+            ),
+            // Modified files include deleted ones.
+            Effect.orElseSucceed(() => []),
+          );
+        },
+        { concurrency: 64 },
+      )).flat();
+      if (big.length === 0 || big.length > BIG_FILES_MAX_SAMPLED) return false;
+      for (const { file, size } of big) {
+        const shrinks = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const handle = yield* fileSystem.open(file, { flag: "r" });
+            let before = 0;
+            let after = 0;
+            for (let part = 0n; part < 8n; part++) {
+              const sample = yield* handle.readAlloc(64 * 1024, { position: (size * part) / 8n });
+              if (Option.isNone(sample)) continue;
+              before += sample.value.length;
+              after += NodeZlib.deflateRawSync(sample.value, { level: 1 }).length;
+            }
+            return after < before * 0.9;
+          }),
+        );
+        if (shrinks) return false;
+      }
+      return true;
+    },
+    Effect.orElseSucceed(() => false),
+  );
+
   type CaptureInput = VcsDriver.VcsCaptureCheckpointInput & {
     readonly rebuildIndex?: true;
     readonly prepareObjectsIn?: string;
@@ -2392,6 +2463,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           ),
         );
 
+        const storeWhole = preparing && (yield* bigFilesResistCompression(input.cwd, commitEnv));
         const addFiles = (exclusions: ReadonlyArray<string>, ignoreErrors: boolean) =>
           gitCommand(
             vcsProcess,
@@ -2405,9 +2477,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               // safecrlf=true refuses LF files under CRLF conversion; capture them as Git's default does.
               "-c",
               "core.safecrlf=false",
-              // Git streams files over core.bigFileThreshold into a pack. They are nearly always media,
-              // where compressing takes minutes and saves nothing, so recovery stores them as they are.
-              ...(preparing ? ["-c", "pack.compression=0"] : []),
+              ...(storeWhole ? ["-c", "pack.compression=0"] : []),
               "add",
               // Unreadable files keep their indexed version and unreadable new files are left out.
               ...(ignoreErrors ? ["--ignore-errors"] : []),
@@ -2493,6 +2563,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             input.cwd,
             commitEnv,
             captureIndex!.attributeFiles,
+            ignoreCase,
             CHECKPOINT_PREPARATION_TIMEOUT_MS,
           );
         const before =

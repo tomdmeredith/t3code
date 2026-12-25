@@ -2126,15 +2126,6 @@ it.effect("a prepared index rechecks same-second edits after a large pack retry 
     yield* jobs[0]!;
     second = 0;
     assert.strictEqual((yield* git(["for-each-ref", "refs/t3"])).stdout, "");
-    // Compressing large media is what kept recovery from finishing, so it is stored whole.
-    const media = (yield* git(["hash-object", "media.bin"])).stdout.trim();
-    const stored = yield* git([
-      "cat-file",
-      "--batch-all-objects",
-      "--batch-check=%(objectname) %(objectsize:disk)",
-    ]);
-    const storedBytes = stored.stdout.split("\n").find((line) => line.startsWith(media));
-    assert.isAbove(Number(storedBytes?.split(" ")[1]), 2048);
     rebuilt = false;
     const target = CheckpointRef.make("refs/t3/other/0");
     yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef: target });
@@ -2187,6 +2178,7 @@ it.effect.each([
     yield* fs.writeFileString(path.join(cwd, "docs", "a.txt"), "one\r\n");
     const live = yield* VcsProcess.VcsProcess;
     const listed: Array<string> = [];
+    let listing = false;
     let first = true;
     let rebuilt = false;
     const timeout = (input: VcsProcess.VcsProcessInput) =>
@@ -2202,11 +2194,15 @@ it.effect.each([
       Effect.provideService(VcsProcess.VcsProcess, {
         run: (input) => {
           if (input.args.includes("read-tree")) rebuilt = true;
-          if (input.args.includes(":(glob,icase)**/.gitattributes")) {
+          if (input.args.some((arg) => arg.endsWith(")**/.gitattributes"))) {
             if ((input.timeoutMs ?? 30_000) < 54_000) return timeout(input);
-            return live
-              .run(input)
-              .pipe(Effect.tap(({ stdout }) => Effect.sync(() => listed.push(stdout))));
+            // Two at once would take two of the few slots interactive Git shares.
+            assert.isFalse(listing);
+            listing = true;
+            return live.run(input).pipe(
+              Effect.tap(({ stdout }) => Effect.sync(() => listed.push(stdout))),
+              Effect.ensuring(Effect.sync(() => (listing = false))),
+            );
           }
           if (input.args.includes("add") && first) {
             first = false;
@@ -2247,6 +2243,70 @@ it.effect.each([
       (yield* git(["show", `${checkpointRef}:docs/a.txt`])).stdout,
       ruleChanges ? "one\n" : "one\r\n",
     );
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect.each([
+  { files: ["media"], whole: true, title: "skips compression when no big file would shrink" },
+  { files: ["media", "log"], whole: false, title: "keeps compression when a big file shrinks" },
+  { files: ["small"], whole: false, title: "keeps compression without a big file" },
+])("a preparation $title", ({ files, whole }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const { git, checkpointRef } = yield* makeCheckpointFixture(
+      yield* GitVcsDriver.makeVcsDriverShape(),
+      cwd,
+    );
+    yield* git(["config", "core.bigFileThreshold", "1m"]);
+    const crypto = yield* SecureRandom.SecureRandom;
+    for (const name of files) {
+      yield* fs.writeFile(
+        path.join(cwd, name),
+        name === "log"
+          ? new Uint8Array(1024 * 1024)
+          : yield* crypto.randomBytes(name === "media" ? 1024 * 1024 : 1024),
+      );
+    }
+    const live = yield* VcsProcess.VcsProcess;
+    const adds: Array<boolean> = [];
+    const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+      Effect.provideService(VcsProcess.VcsProcess, {
+        run: (input) => {
+          if (!input.args.includes("add")) return live.run(input);
+          adds.push(input.args.includes("pack.compression=0"));
+          return adds.length > 1
+            ? live.run(input)
+            : Effect.fail(
+                new VcsProcessTimeoutError({
+                  operation: input.operation,
+                  command: "git",
+                  cwd,
+                  timeoutMs: 30_000,
+                }),
+              );
+        },
+      }),
+    );
+    let job: Effect.Effect<void, VcsError> | undefined;
+    const onStagingTimeout = (prepare: Effect.Effect<void, VcsError>) => {
+      job = prepare;
+    };
+    yield* Effect.flip(
+      driver.checkpoints.captureCheckpoint({ cwd, checkpointRef, onStagingTimeout }),
+    );
+    yield* job!;
+    yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+    assert.isFalse(adds[0]);
+    assert.strictEqual(adds[1], whole);
+    assert.isFalse(adds.at(-1));
+    for (const name of files) {
+      assert.strictEqual(
+        (yield* git(["rev-parse", `${checkpointRef}:${name}`])).stdout,
+        (yield* git(["hash-object", name])).stdout,
+      );
+    }
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 

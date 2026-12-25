@@ -772,6 +772,7 @@ export const make = (
       cwd: string,
       env: NodeJS.ProcessEnv,
       external: ReadonlyArray<string>,
+      ignoreCase: boolean,
       timeoutMs: number,
     ) {
       // `--directory` names an ignored folder without walking it, unless it holds tracked files.
@@ -793,7 +794,7 @@ export const make = (
               "-z",
               "--",
               // Git on a case-insensitive disk reads these under any capitalization.
-              ":(glob,icase)**/.gitattributes",
+              ignoreCase ? ":(glob,icase)**/.gitattributes" : ":(glob)**/.gitattributes",
             ],
             timeoutMs,
             maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
